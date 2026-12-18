@@ -18,3 +18,8 @@ systemctl --user daemon-reload
 systemctl --user enable --now otsvetd.service otsvet-call.service
 systemctl --user restart otsvetd.service otsvet-call.service
 echo "Otsvet is installed. Open Otsvet on the phone, then: otsvetctl phones; otsvetctl pair"
+# Sandboxed apps (a Flatpak browser) open links through the portal, which keeps its own choice per app: Otsvet there too.
+if command -v flatpak >/dev/null; then
+    flatpak permissions desktop-used-apps 2>/dev/null | awk '$2 ~ /^x-scheme-handler\/(tel|callto)$/ {print $2, $3}' |
+        while read -r kind app; do flatpak permission-set desktop-used-apps "$kind" "$app" dev.otsvet.Call 3 3; done
+fi
