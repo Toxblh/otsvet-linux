@@ -1,5 +1,7 @@
 [workspace]
-members = ["otsvet-proto", "otsvetd"]
+members = ["otsvet-proto", "otsvetd", "otsvetctl", "otsvet-call"]
+# The call window needs GTK 4 and libadwaita to build: `cargo build -p otsvet-call` where they are.
+default-members = ["otsvet-proto", "otsvetd", "otsvetctl"]
 resolver = "2"
 
 [workspace.package]

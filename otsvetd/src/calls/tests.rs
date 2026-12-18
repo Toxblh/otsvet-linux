@@ -155,7 +155,7 @@ async fn connected(hub: &Hub) {
 }
 
 /// What `Calls` adds to a call of the protocol.
-const OURS: [&str; 5] = ["phone", "phone_name", "muted", "voice", "voice_detail"];
+const OURS: [&str; 6] = ["phone", "phone_name", "muted", "voice", "voice_detail", "since"];
 
 /// The cross-check's first half: every example of `calls` the phone may send is told on D-Bus as it is, and shown
 /// (or not) as the notification 4r asks for.
@@ -1190,8 +1190,8 @@ async fn bluetooth_is_paired_over_net_and_the_voice_check_passes() {
     bt.lock().unwrap().paired = true;
     assert_eq!(phone.next().await, example("calls_bt/bonded.json"));
     assert_eq!(phone.next().await, example("calls_bt/connected.json"));
-    // The check at the end asks the phone how it stands.
-    assert_eq!(phone.next().await, example("calls_bt/check.json"));
+    // The check at the end asks the phone how it stands, telling it the adapter it is paired with.
+    assert_eq!(phone.next().await, example("calls_bt/check-addr.json"));
     phone.push("calls_bt/connected.json").await;
     let report: Value = serde_json::from_str(&pairing.await.unwrap().unwrap()).unwrap();
     assert_eq!(
@@ -1242,7 +1242,9 @@ async fn bluetooth_is_paired_over_net_and_the_voice_check_passes() {
             let hub = hub.clone();
             tokio::spawn(async move { hub.test_voice("").await })
         };
-        assert_eq!(phone.next().await, example("calls_bt/check.json"));
+        // With the adapter when BlueZ has the phone, else bare.
+        let asked = phone.next().await;
+        assert!(asked == example("calls_bt/check-addr.json") || asked == example("calls_bt/check.json"), "{asked}");
         if let Some(a) = answer {
             phone.push(a).await;
         }

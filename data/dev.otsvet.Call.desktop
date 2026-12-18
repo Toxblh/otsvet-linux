@@ -1,0 +1,14 @@
+[Desktop Entry]
+Type=Application
+Name=Otsvet
+Name[ru]=Отсвет
+Name[uk]=Отсвет
+Comment=Calls of your phone on this computer
+Comment[ru]=Звонки телефона на этом компьютере
+Comment[uk]=Дзвінки телефону на цьому комп'ютері
+Exec=otsvet-call %u
+Icon=call-start-symbolic
+Terminal=false
+Categories=Network;Telephony;
+MimeType=x-scheme-handler/tel;x-scheme-handler/callto;
+StartupNotify=false

@@ -167,7 +167,7 @@ phone    → {"t":"calls_bt","state":"confirm","passkey":"123456"}   the six dig
 either   → {"t":"calls_bt","state":"bonded"}                       this end holds the bond
 either   → {"t":"calls_bt","state":"connected","hfp":true}         this end sees the hands-free link up
 either   → {"t":"calls_bt","state":"failed","reason":R,"detail":"..."}
-computer → {"t":"calls_bt","do":"check"}                           the phone answers with its state now
+computer → {"t":"calls_bt","do":"check","addr"?}                   the phone answers with its state now
 ```
 
 A phone cannot read its own Bluetooth address, so the computer tells its adapter's and the phone makes the bond to
@@ -179,7 +179,9 @@ answered by an app. `R`: `no_bluetooth` (off or absent), `no_permission`, `refus
 differ: nothing is confirmed), `timeout`, `not_bonded`, `no_hfp` (bonded, but the hands-free link did not come up;
 `detail` says what is missing). Both ends say `bonded` and `connected` as they see them, so that each shows the
 same result: the voice is counted as working only when both said `connected` with `"hfp":true` and the computer's
-own check of its sound path passed. Only in `voice`: else `not_allowed`.
+own check of its sound path passed. Only in `voice`: else `not_allowed`. A `check` carries the computer's adapter in
+`addr` when it knows it: a phone paired with it another way (its settings, another app) keeps that address as the
+computer's, as after `pair`.
 
 **Voice over Bluetooth (the baseline).** Otsvet carries no voice here. A computer that is the phone's hands-free
 (HFP, the computer in the HF role: PipeWire's `org.pipewire.Telephony`, or oFono) sees the same call there, and

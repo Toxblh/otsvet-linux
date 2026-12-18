@@ -1,0 +1,761 @@
+//! otsvet-call: the window of a phone's call on this computer, GTK 4 and libadwaita. Who (avatar and name), how
+//! long, the voice heard (left half) and sent (right half), mute, keypad, hang up; answer and decline when it rings.
+//! It runs in the session (`--service`) and comes up by itself when a call rings or is made; `--call tel:…` opens it
+//! with a number to call (nothing is dialled until Call is pressed). Everything goes through otsvetd on D-Bus.
+
+mod model;
+
+use std::{
+    cell::RefCell,
+    collections::VecDeque,
+    rc::Rc,
+    time::{Duration, Instant},
+};
+
+use adw::prelude::*;
+use gtk::{gdk, gio, glib};
+use model::{words, Shown};
+
+const APP_ID: &str = "dev.otsvet.Call";
+const BUS: &str = "dev.otsvet.Otsvet1";
+const PATH: &str = "/dev/otsvet/Calls1";
+const IFACE: &str = "dev.otsvet.Calls1";
+/// Bars on each half of the voice.
+const BARS: usize = 18;
+
+const CSS: &str = r#"
+.otsvet-call { padding: 18px 20px 20px 20px; }
+.otsvet-call .call-button { min-width: 54px; min-height: 54px; padding: 0; }
+.otsvet-call .call-button image { -gtk-icon-size: 22px; }
+.otsvet-call button.answer { background-color: @success_bg_color; color: @success_fg_color; }
+.otsvet-call button.end { background-color: @destructive_bg_color; color: @destructive_fg_color; }
+.otsvet-call button.end:hover { filter: brightness(1.08); }
+.otsvet-call button.end:active { filter: brightness(0.92); }
+.otsvet-call button.answer:hover { filter: brightness(1.08); }
+.otsvet-call button.answer:active { filter: brightness(0.92); }
+.otsvet-call togglebutton.call-button:checked { background-color: @window_fg_color; color: @window_bg_color; }
+.otsvet-call .keypad button { min-width: 64px; min-height: 46px; padding: 2px 0; }
+.otsvet-call .keypad .digit { font-size: 1.35em; font-weight: 500; }
+.otsvet-call .keypad .letters { font-size: 0.62em; opacity: 0.6; letter-spacing: 1px; }
+.otsvet-call .typed { font-size: 1.4em; font-feature-settings: "tnum"; min-height: 1.6em; }
+.otsvet-call .call-name { font-weight: 700; font-size: 1.25em; }
+"#;
+
+#[derive(Default)]
+struct State {
+    shown: Option<Shown>,
+    /// The voice heard and sent, newest first.
+    heard: VecDeque<f32>,
+    sent: VecDeque<f32>,
+    /// The last levels told, and when.
+    level: (f32, f32, Option<Instant>),
+    /// A number to call (`--call`), not dialled yet.
+    to_dial: Option<String>,
+    /// "Call ended" is shown until then.
+    ended_until: Option<Instant>,
+    /// An error shown in place of the note until then.
+    error: Option<(String, Instant)>,
+    /// Tones typed in this call.
+    typed: String,
+    /// A demo call (`--demo`): nothing goes to otsvetd.
+    demo: bool,
+}
+
+struct Ui {
+    window: adw::ApplicationWindow,
+    avatar: adw::Avatar,
+    name: gtk::Label,
+    sub: gtk::Label,
+    note: gtk::Label,
+    wave: gtk::DrawingArea,
+    keypad: gtk::Revealer,
+    typed: gtk::Label,
+    mute: gtk::ToggleButton,
+    keys: gtk::ToggleButton,
+    hang_up: gtk::Button,
+    decline: gtk::Button,
+    answer: gtk::Button,
+    call: gtk::Button,
+    cancel: gtk::Button,
+    st: RefCell<State>,
+    bus: RefCell<Option<gio::DBusConnection>>,
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn round_button(icon: &str, tip: &str, classes: &[&str]) -> gtk::Button {
+    let b = gtk::Button::from_icon_name(icon);
+    b.set_tooltip_text(Some(tip));
+    b.add_css_class("circular");
+    b.add_css_class("call-button");
+    for c in classes {
+        b.add_css_class(c);
+    }
+    b.set_halign(gtk::Align::Center);
+    b.update_property(&[gtk::accessible::Property::Label(tip)]);
+    b
+}
+
+fn round_toggle(icon: &str, tip: &str) -> gtk::ToggleButton {
+    let b = gtk::ToggleButton::new();
+    b.set_icon_name(icon);
+    b.set_tooltip_text(Some(tip));
+    b.add_css_class("circular");
+    b.add_css_class("call-button");
+    b.set_halign(gtk::Align::Center);
+    b.update_property(&[gtk::accessible::Property::Label(tip)]);
+    b
+}
+
+const KEYS: [(&str, &str); 12] = [
+    ("1", ""),
+    ("2", "ABC"),
+    ("3", "DEF"),
+    ("4", "GHI"),
+    ("5", "JKL"),
+    ("6", "MNO"),
+    ("7", "PQRS"),
+    ("8", "TUV"),
+    ("9", "WXYZ"),
+    ("*", ""),
+    ("0", "+"),
+    ("#", ""),
+];
+
+impl Ui {
+    fn build(app: &adw::Application) -> Rc<Ui> {
+        let w = words();
+        let window = adw::ApplicationWindow::builder()
+            .application(app)
+            .title("Otsvet")
+            .default_width(440)
+            .resizable(false)
+            .hide_on_close(true)
+            .build();
+
+        let avatar = adw::Avatar::new(56, None, true);
+        avatar.set_valign(gtk::Align::Center);
+        let name = gtk::Label::builder()
+            .xalign(0.0)
+            .ellipsize(gtk::pango::EllipsizeMode::End)
+            .max_width_chars(20)
+            .css_classes(["call-name"])
+            .build();
+        let sub = gtk::Label::builder()
+            .xalign(0.0)
+            .ellipsize(gtk::pango::EllipsizeMode::End)
+            .css_classes(["dim-label", "numeric"])
+            .build();
+        let note = gtk::Label::builder()
+            .xalign(0.0)
+            .ellipsize(gtk::pango::EllipsizeMode::End)
+            .css_classes(["dim-label", "caption"])
+            .visible(false)
+            .build();
+        let texts = gtk::Box::new(gtk::Orientation::Vertical, 2);
+        texts.set_valign(gtk::Align::Center);
+        texts.set_hexpand(true);
+        texts.append(&name);
+        texts.append(&sub);
+        texts.append(&note);
+        let wave = gtk::DrawingArea::builder()
+            .content_width(150)
+            .content_height(40)
+            .valign(gtk::Align::Center)
+            .build();
+        wave.update_property(&[gtk::accessible::Property::Label("Voice")]);
+        let top = gtk::Box::new(gtk::Orientation::Horizontal, 14);
+        top.append(&avatar);
+        top.append(&texts);
+        top.append(&wave);
+
+        // The keypad, above the buttons.
+        let typed = gtk::Label::builder().css_classes(["typed", "numeric"]).ellipsize(gtk::pango::EllipsizeMode::Start).build();
+        let grid = gtk::Grid::builder()
+            .row_spacing(8)
+            .column_spacing(14)
+            .halign(gtk::Align::Center)
+            .css_classes(["keypad"])
+            .build();
+        let pad = gtk::Box::new(gtk::Orientation::Vertical, 8);
+        pad.set_margin_top(4);
+        pad.append(&typed);
+        pad.append(&grid);
+        let keypad = gtk::Revealer::builder()
+            .transition_type(gtk::RevealerTransitionType::SlideDown)
+            .child(&pad)
+            .build();
+
+        let mute = round_toggle("microphone-disabled-symbolic", w.mute);
+        let keys = round_toggle("input-dialpad-symbolic", w.keypad);
+        let hang_up = round_button("call-stop-symbolic", w.hang_up, &["end"]);
+        let decline = round_button("call-stop-symbolic", w.decline, &["end"]);
+        let answer = round_button("call-start-symbolic", w.answer, &["answer"]);
+        let call = round_button("call-start-symbolic", w.call, &["answer"]);
+        let cancel = round_button("window-close-symbolic", "Cancel", &[]);
+        let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        buttons.set_homogeneous(true);
+        for b in [mute.upcast_ref::<gtk::Widget>(), keys.upcast_ref(), cancel.upcast_ref(), decline.upcast_ref(), answer.upcast_ref(), call.upcast_ref(), hang_up.upcast_ref()] {
+            buttons.append(b);
+        }
+
+        let root = gtk::Box::new(gtk::Orientation::Vertical, 16);
+        root.add_css_class("otsvet-call");
+        root.append(&top);
+        root.append(&keypad);
+        root.append(&buttons);
+        // The whole window drags, as a header bar would.
+        let handle = gtk::WindowHandle::new();
+        handle.set_child(Some(&root));
+        window.set_content(Some(&handle));
+
+        let ui = Rc::new(Ui {
+            window,
+            avatar,
+            name,
+            sub,
+            note,
+            wave,
+            keypad,
+            typed,
+            mute,
+            keys,
+            hang_up,
+            decline,
+            answer,
+            call,
+            cancel,
+            st: RefCell::new(State {
+                heard: VecDeque::from(vec![0.0; BARS]),
+                sent: VecDeque::from(vec![0.0; BARS]),
+                ..Default::default()
+            }),
+            bus: RefCell::new(None),
+        });
+
+        for (i, (d, letters)) in KEYS.iter().enumerate() {
+            let b = gtk::Button::new();
+            b.add_css_class("flat");
+            let v = gtk::Box::new(gtk::Orientation::Vertical, 0);
+            v.append(&gtk::Label::builder().label(*d).css_classes(["digit"]).build());
+            v.append(&gtk::Label::builder().label(if letters.is_empty() { " " } else { letters }).css_classes(["letters"]).build());
+            b.set_child(Some(&v));
+            b.update_property(&[gtk::accessible::Property::Label(d)]);
+            let u = Rc::downgrade(&ui);
+            let d = d.to_string();
+            b.connect_clicked(move |_| {
+                if let Some(u) = u.upgrade() {
+                    u.key(&d);
+                }
+            });
+            grid.attach(&b, (i % 3) as i32, (i / 3) as i32, 1, 1);
+        }
+        // Keys typed on the keyboard too, while the keypad is open.
+        let typing = gtk::EventControllerKey::new();
+        {
+            let u = Rc::downgrade(&ui);
+            typing.connect_key_pressed(move |_, key, _, _| {
+                let Some(u) = u.upgrade() else { return glib::Propagation::Proceed };
+                let Some(c) = key.to_unicode() else { return glib::Propagation::Proceed };
+                if (c.is_ascii_digit() || c == '*' || c == '#' || c == '+') && (u.keypad.reveals_child() || u.st.borrow().to_dial.is_some()) {
+                    u.key(&c.to_string());
+                    return glib::Propagation::Stop;
+                }
+                if key == gdk::Key::BackSpace && u.st.borrow().to_dial.is_some() {
+                    let mut st = u.st.borrow_mut();
+                    if let Some(n) = st.to_dial.as_mut() {
+                        n.pop();
+                    }
+                    drop(st);
+                    u.render();
+                    return glib::Propagation::Stop;
+                }
+                glib::Propagation::Proceed
+            });
+        }
+        ui.window.add_controller(typing);
+
+        let u = Rc::downgrade(&ui);
+        ui.keys.connect_toggled(move |b| {
+            if let Some(u) = u.upgrade() {
+                u.keypad.set_reveal_child(b.is_active());
+            }
+        });
+        let on = |b: &gtk::Button, f: fn(&Ui)| {
+            let u = Rc::downgrade(&ui);
+            b.connect_clicked(move |_| {
+                if let Some(u) = u.upgrade() {
+                    f(&u);
+                }
+            });
+        };
+        on(&ui.hang_up, |u| u.command("Hangup"));
+        on(&ui.decline, |u| u.command("Decline"));
+        on(&ui.answer, |u| u.command("Answer"));
+        on(&ui.call, |u| u.dial());
+        on(&ui.cancel, |u| {
+            u.st.borrow_mut().to_dial = None;
+            u.render();
+        });
+        {
+            let u = Rc::downgrade(&ui);
+            ui.mute.connect_clicked(move |b| {
+                if let Some(u) = u.upgrade() {
+                    u.set_mute(b.is_active());
+                }
+            });
+        }
+        {
+            let u = Rc::downgrade(&ui);
+            ui.wave.set_draw_func(move |_, cr, w, h| {
+                if let Some(u) = u.upgrade() {
+                    u.draw_wave(cr, w as f64, h as f64);
+                }
+            });
+        }
+        ui.render();
+        ui
+    }
+
+    /// Calls `method` on otsvetd with `args`; an error is shown for a while.
+    fn send(self: &Ui, method: &'static str, args: glib::Variant) {
+        if self.st.borrow().demo {
+            return;
+        }
+        let Some(bus) = self.bus.borrow().clone() else {
+            self.error("otsvetd is not running");
+            return;
+        };
+        let note = self.note.clone();
+        glib::spawn_future_local(async move {
+            let r = bus
+                .call_future(Some(BUS), PATH, IFACE, method, Some(&args), None, gio::DBusCallFlags::NONE, 20_000)
+                .await;
+            if let Err(e) = r {
+                // The reason otsvetd gave, without D-Bus's error name before it.
+                let text = e.message().rsplit_once(": ").map(|(_, m)| m.to_string()).unwrap_or_else(|| e.message().to_string());
+                note.set_label(&text);
+                note.add_css_class("error");
+                note.set_visible(true);
+            }
+        });
+    }
+
+    fn error(&self, e: &str) {
+        self.st.borrow_mut().error = Some((e.to_string(), Instant::now() + Duration::from_secs(5)));
+        self.render();
+    }
+
+    fn command(&self, method: &'static str) {
+        let Some(s) = self.st.borrow().shown.clone() else { return };
+        self.send(method, (s.phone, s.call).to_variant());
+        if self.st.borrow().demo {
+            if method == "Answer" {
+                let mut st = self.st.borrow_mut();
+                if let Some(s) = st.shown.as_mut() {
+                    s.state = "active".into();
+                    s.since = Some(now_ms());
+                }
+            } else {
+                self.calls_now(&[]);
+            }
+            self.render();
+        }
+    }
+
+    fn set_mute(&self, on: bool) {
+        let Some(s) = self.st.borrow().shown.clone() else { return };
+        self.send("Mute", (s.phone, on).to_variant());
+        if let Some(s) = self.st.borrow_mut().shown.as_mut() {
+            s.muted = on;
+        }
+    }
+
+    fn key(&self, d: &str) {
+        let mut st = self.st.borrow_mut();
+        if let Some(n) = st.to_dial.as_mut() {
+            n.push_str(d);
+            drop(st);
+            self.render();
+            return;
+        }
+        let Some(s) = st.shown.clone() else { return };
+        if s.state != "active" {
+            return;
+        }
+        st.typed.push_str(d);
+        drop(st);
+        self.send("SendTones", (s.phone, s.call, d.to_string()).to_variant());
+        self.render();
+    }
+
+    /// Dials the number from `--call` on the only paired phone (otsvetd picks it: an empty phone).
+    fn dial(&self) {
+        let Some(n) = self.st.borrow().to_dial.clone().filter(|n| !n.is_empty()) else { return };
+        self.st.borrow_mut().to_dial = None;
+        self.send("Dial", (String::new(), n).to_variant());
+        self.render();
+    }
+
+    /// `Calls` as otsvetd says it now.
+    fn calls_now(&self, rows: &[serde_json::Value]) {
+        let shown = model::pick(rows);
+        let was = {
+            let mut st = self.st.borrow_mut();
+            let was = st.shown.clone();
+            if shown.as_ref().map(|s| (&s.phone, &s.call)) != was.as_ref().map(|s| (&s.phone, &s.call)) {
+                st.typed.clear();
+            }
+            if was.is_some() && shown.is_none() {
+                st.ended_until = Some(Instant::now() + Duration::from_millis(1600));
+            }
+            if shown.is_some() {
+                st.ended_until = None;
+                st.to_dial = None;
+            }
+            st.shown = shown.clone();
+            was
+        };
+        if shown.is_none() {
+            self.keys.set_active(false);
+        }
+        self.render();
+        // Up when a call starts or rings; it stays where it was put otherwise.
+        let ringing_now = shown.as_ref().is_some_and(|s| s.state == "ringing");
+        let ringing_was = was.as_ref().is_some_and(|s| s.state == "ringing");
+        if shown.is_some() && (was.is_none() || (ringing_now && !ringing_was)) {
+            self.window.present();
+        }
+    }
+
+    fn levels(&self, heard: f64, sent: f64) {
+        self.st.borrow_mut().level = (heard as f32, sent as f32, Some(Instant::now()));
+    }
+
+    /// 25 times a second: the voice moves on, the clock goes on, "Call ended" goes.
+    fn tick(&self) {
+        let talking = {
+            let mut st = self.st.borrow_mut();
+            let talking = st.shown.as_ref().is_some_and(|s| s.state == "active");
+            let (h, s, at) = st.level;
+            let fresh = at.is_some_and(|t| t.elapsed() < Duration::from_millis(150));
+            let (h, s) = if fresh && talking { (h, s) } else { (st.heard[0] * 0.6, st.sent[0] * 0.6) };
+            if !fresh {
+                st.level = (h, s, at);
+            }
+            st.heard.push_front(h);
+            st.heard.truncate(BARS);
+            st.sent.push_front(s);
+            st.sent.truncate(BARS);
+            if st.ended_until.is_some_and(|t| Instant::now() > t) {
+                st.ended_until = None;
+                if st.shown.is_none() && st.to_dial.is_none() {
+                    drop(st);
+                    self.window.set_visible(false);
+                    self.render();
+                    return;
+                }
+            }
+            if st.error.as_ref().is_some_and(|(_, t)| Instant::now() > *t) {
+                st.error = None;
+            }
+            talking
+        };
+        if self.window.is_visible() {
+            if talking || self.st.borrow().heard.iter().chain(self.st.borrow().sent.iter()).any(|v| *v > 0.01) {
+                self.wave.queue_draw();
+            }
+            self.render_text();
+        }
+    }
+
+    fn render_text(&self) {
+        let st = self.st.borrow();
+        let w = words();
+        let (sub, note) = match (&st.shown, &st.to_dial) {
+            (Some(s), _) => (model::subtitle(s, now_ms()), model::note(s)),
+            (None, Some(_)) => (w.call.to_string(), None),
+            (None, None) => (if st.ended_until.is_some() { w.ended.to_string() } else { String::new() }, None),
+        };
+        let note = st.error.as_ref().map(|(e, _)| e.clone()).or(note);
+        if self.sub.label() != sub {
+            self.sub.set_label(&sub);
+        }
+        self.note.set_visible(note.is_some());
+        if let Some(n) = note {
+            if self.note.label() != n {
+                self.note.set_label(&n);
+            }
+            if st.error.is_some() {
+                self.note.add_css_class("error");
+            } else {
+                self.note.remove_css_class("error");
+            }
+        }
+        if self.typed.label() != st.typed {
+            self.typed.set_label(&st.typed);
+        }
+    }
+
+    fn render(&self) {
+        {
+            let st = self.st.borrow();
+            let shown = st.shown.as_ref();
+            let state = shown.map(|s| s.state.as_str()).unwrap_or("");
+            let dialing_out = st.to_dial.is_some() && shown.is_none();
+            let (title, named) = match (shown, &st.to_dial) {
+                (Some(s), _) => (s.title.clone(), s.named),
+                (None, Some(n)) => (if n.is_empty() { "…".into() } else { n.clone() }, false),
+                (None, None) => (self.name.label().to_string(), self.avatar.shows_initials()),
+            };
+            self.name.set_label(&title);
+            self.avatar.set_text(Some(&title));
+            self.avatar.set_show_initials(named);
+            let ringing = state == "ringing";
+            let live = matches!(state, "active" | "dialing" | "held");
+            self.decline.set_visible(ringing);
+            self.answer.set_visible(ringing);
+            self.mute.set_visible(live);
+            self.keys.set_visible(live && state == "active");
+            self.hang_up.set_visible(live);
+            self.call.set_visible(dialing_out);
+            self.cancel.set_visible(dialing_out);
+            self.call.set_sensitive(st.to_dial.as_ref().is_some_and(|n| !n.is_empty()));
+            self.mute.set_active(shown.is_some_and(|s| s.muted));
+            // The voice only while it is talked here.
+            self.wave.set_visible(shown.is_some_and(|s| s.voice != "phone" && s.state != "ringing"));
+            if !live {
+                self.keypad.set_reveal_child(false);
+                self.keys.set_active(false);
+            }
+        }
+        self.render_text();
+    }
+
+    /// The voice: heard on the left half, sent on the right, the newest at the middle; rounded bars that fade as
+    /// they move out, a dot where there is silence.
+    fn draw_wave(&self, cr: &gtk::cairo::Context, w: f64, h: f64) {
+        let st = self.st.borrow();
+        let sm = adw::StyleManager::default();
+        let accent = sm.accent_color();
+        let heard = accent.to_rgba();
+        let other = if matches!(accent, adw::AccentColor::Green | adw::AccentColor::Teal) {
+            adw::AccentColor::Blue
+        } else {
+            adw::AccentColor::Green
+        };
+        let sent = other.to_rgba();
+        let mid = w / 2.0;
+        let step = (mid - 3.0) / BARS as f64;
+        let bar = (step * 0.5).clamp(2.0, 4.0);
+        cr.set_line_cap(gtk::cairo::LineCap::Round);
+        cr.set_line_width(bar);
+        let half = h / 2.0 - bar / 2.0;
+        for (side, color, dir) in [(&st.heard, heard, -1.0), (&st.sent, sent, 1.0)] {
+            for (i, v) in side.iter().enumerate() {
+                let x = mid + dir * (3.0 + step * (i as f64 + 0.5));
+                let fade = 1.0 - 0.6 * i as f64 / BARS as f64;
+                // A level's square root: quiet speech still moves the bars.
+                let len = (half * (*v as f64).sqrt()).max(0.01);
+                cr.set_source_rgba(
+                    color.red() as f64,
+                    color.green() as f64,
+                    color.blue() as f64,
+                    if *v > 0.02 { fade } else { 0.35 * fade },
+                );
+                cr.move_to(x, h / 2.0 - len);
+                cr.line_to(x, h / 2.0 + len);
+                let _ = cr.stroke();
+            }
+        }
+    }
+}
+
+fn on_bus(ui: &Rc<Ui>, bus: gio::DBusConnection) {
+    *ui.bus.borrow_mut() = Some(bus.clone());
+    let u = Rc::downgrade(ui);
+    let calls = move |s: &str| {
+        if let (Some(u), Ok(serde_json::Value::Array(rows))) = (u.upgrade(), serde_json::from_str(s)) {
+            u.calls_now(&rows);
+        }
+    };
+    let c = calls.clone();
+    #[allow(deprecated)]
+    bus.signal_subscribe(Some(BUS), Some(IFACE), Some("CallsChanged"), Some(PATH), None, gio::DBusSignalFlags::NONE, move |_, _, _, _, _, p| {
+        if let Some((s,)) = p.get::<(String,)>() {
+            c(&s);
+        }
+    });
+    let u = Rc::downgrade(ui);
+    #[allow(deprecated)]
+    bus.signal_subscribe(Some(BUS), Some(IFACE), Some("Levels"), Some(PATH), None, gio::DBusSignalFlags::NONE, move |_, _, _, _, _, p| {
+        if let (Some(u), Some((_, heard, sent))) = (u.upgrade(), p.get::<(String, f64, f64)>()) {
+            u.levels(heard, sent);
+        }
+    });
+    // otsvetd (re)starting: what it says now.
+    let c = calls.clone();
+    let b = bus.clone();
+    #[allow(deprecated)]
+    bus.signal_subscribe(
+        Some("org.freedesktop.DBus"),
+        Some("org.freedesktop.DBus"),
+        Some("NameOwnerChanged"),
+        Some("/org/freedesktop/DBus"),
+        Some(BUS),
+        gio::DBusSignalFlags::NONE,
+        move |_, _, _, _, _, _| {
+            let (c, b) = (c.clone(), b.clone());
+            glib::spawn_future_local(async move { ask(&b, &c).await });
+        },
+    );
+    glib::spawn_future_local(async move { ask(&bus, &calls).await });
+}
+
+async fn ask(bus: &gio::DBusConnection, then: &impl Fn(&str)) {
+    if let Ok(v) = bus
+        .call_future(Some(BUS), PATH, IFACE, "Calls", None, Some(glib::VariantTy::new("(s)").unwrap()), gio::DBusCallFlags::NONE, 5_000)
+        .await
+    {
+        if let Some((s,)) = v.get::<(String,)>() {
+            then(&s);
+        }
+    }
+}
+
+/// `--demo`: a call that talks, with voices made up, to look at the window without a phone.
+fn demo(ui: &Rc<Ui>, ringing: bool) {
+    {
+        let mut st = ui.st.borrow_mut();
+        st.demo = true;
+    }
+    ui.calls_now(&[serde_json::json!({
+        "phone": "demo", "phone_name": "Pixel 8", "id": "1", "state": if ringing { "ringing" } else { "active" },
+        "name": "Alice Example", "number": "+1 555 0100", "since": now_ms() - 27_000, "muted": false, "voice": "hfp"
+    })]);
+    let u = Rc::downgrade(ui);
+    let start = Instant::now();
+    glib::timeout_add_local(Duration::from_millis(40), move || {
+        let Some(u) = u.upgrade() else { return glib::ControlFlow::Break };
+        let t = start.elapsed().as_secs_f64();
+        // Two people taking turns, each with syllables.
+        let syll = |t: f64, f: f64| ((t * f).sin().abs() * (0.6 + 0.4 * (t * 1.7 * f).sin())).max(0.0);
+        let them = if (t / 3.0) as u64 % 2 == 0 { syll(t, 7.0) * 0.8 } else { 0.0 };
+        let me = if (t / 3.0) as u64 % 2 == 1 { syll(t, 6.0) * 0.7 } else { 0.0 };
+        u.levels(them, me);
+        glib::ControlFlow::Continue
+    });
+}
+
+fn main() -> glib::ExitCode {
+    let app = adw::Application::builder()
+        .application_id(APP_ID)
+        .flags(gio::ApplicationFlags::HANDLES_COMMAND_LINE)
+        .build();
+    let ui: Rc<RefCell<Option<Rc<Ui>>>> = Rc::default();
+    {
+        let ui = ui.clone();
+        app.connect_startup(move |app| {
+            let css = gtk::CssProvider::new();
+            css.load_from_string(CSS);
+            if let Some(d) = gdk::Display::default() {
+                gtk::style_context_add_provider_for_display(&d, &css, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
+            }
+            let u = Ui::build(app);
+            {
+                let u = Rc::downgrade(&u);
+                glib::timeout_add_local(Duration::from_millis(40), move || match u.upgrade() {
+                    Some(u) => {
+                        u.tick();
+                        glib::ControlFlow::Continue
+                    }
+                    None => glib::ControlFlow::Break,
+                });
+            }
+            let w = Rc::downgrade(&u);
+            glib::spawn_future_local(async move {
+                match gio::bus_get_future(gio::BusType::Session).await {
+                    Ok(bus) => {
+                        if let Some(u) = w.upgrade() {
+                            on_bus(&u, bus);
+                        }
+                    }
+                    Err(e) => eprintln!("otsvet-call: no session bus: {e}"),
+                }
+            });
+            *ui.borrow_mut() = Some(u);
+        });
+    }
+    let held = Rc::new(RefCell::new(None::<gio::ApplicationHoldGuard>));
+    app.connect_command_line(move |app, cmd| {
+        let args: Vec<String> = cmd.arguments().iter().map(|a| a.to_string_lossy().into_owned()).collect();
+        let Some(u) = ui.borrow().clone() else { return glib::ExitCode::FAILURE };
+        let mut it = args.iter().skip(1);
+        let mut shown = false;
+        while let Some(a) = it.next() {
+            match a.as_str() {
+                "--service" => {
+                    if held.borrow().is_none() {
+                        *held.borrow_mut() = Some(app.hold());
+                    }
+                }
+                "--call" => {
+                    let link = it.next().cloned().unwrap_or_default();
+                    u.st.borrow_mut().to_dial = Some(model::number_of_link(&link).unwrap_or_default());
+                    u.render();
+                    shown = true;
+                }
+                "--demo" => {
+                    demo(&u, false);
+                    shown = true;
+                }
+                "--demo-ringing" => {
+                    demo(&u, true);
+                    shown = true;
+                }
+                "--shot" => {
+                    // A picture of the window to FILE after a moment, then quit: to look at it from afar.
+                    let file = it.next().cloned().unwrap_or_else(|| "otsvet-call.png".into());
+                    let (w, app) = (u.window.clone(), app.clone());
+                    glib::timeout_add_local_once(Duration::from_millis(2500), move || {
+                        let p = gtk::WidgetPaintable::new(Some(&w));
+                        let snap = gtk::Snapshot::new();
+                        p.snapshot(&snap, w.width() as f64, w.height() as f64);
+                        if let (Some(node), Some(r)) = (snap.to_node(), w.native().and_then(|n| n.renderer())) {
+                            let _ = r.render_texture(node, None).save_to_png(&file);
+                        }
+                        app.quit();
+                    });
+                }
+                "--dark" => adw::StyleManager::default().set_color_scheme(adw::ColorScheme::ForceDark),
+                "--keypad" => {
+                    u.keys.set_active(true);
+                }
+                "--help" | "-h" => {
+                    print!(
+                        "otsvet-call [--service] [--call tel:NUMBER] [--demo | --demo-ringing]\n\
+                         --service  stay in the session and come up for calls\n\
+                         --call     open with a number to call (dialled when Call is pressed)\n",
+                    );
+                    return glib::ExitCode::SUCCESS;
+                }
+                link if link.starts_with("tel:") || link.starts_with("callto:") => {
+                    u.st.borrow_mut().to_dial = Some(model::number_of_link(link).unwrap_or_default());
+                    u.render();
+                    shown = true;
+                }
+                _ => {}
+            }
+        }
+        if shown || u.st.borrow().shown.is_some() {
+            u.window.present();
+        }
+        glib::ExitCode::SUCCESS
+    });
+    app.run()
+}

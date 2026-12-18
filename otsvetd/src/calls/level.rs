@@ -323,11 +323,124 @@ pub fn stream_index(list: &str, address: Option<&str>) -> Option<u32> {
 
 const SINK: &str = "otsvet_call";
 
+/// The last levels of the voice heard and sent (f32 bits, 0 to 1): see [`meters`].
+static HEARD: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static SENT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// A block's RMS on a scale a window draws: 0 at -60 dBFS and below, 1 at full scale.
+pub fn shown(s: &[f32]) -> f32 {
+    if s.is_empty() {
+        return 0.0;
+    }
+    let rms = (s.iter().map(|v| (*v as f64) * (*v as f64)).sum::<f64>() / s.len() as f64).sqrt();
+    ((db(rms) + 60.0) / 60.0).clamp(0.0, 1.0) as f32
+}
+
+fn set(at: &std::sync::atomic::AtomicU32, v: f32) {
+    at.store(v.to_bits(), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The levels of the call's voice now, heard and sent, 0 to 1.
+pub fn meters() -> (f64, f64) {
+    let get = |a: &std::sync::atomic::AtomicU32| f32::from_bits(a.load(std::sync::atomic::Ordering::Relaxed)) as f64;
+    (get(&HEARD), get(&SENT))
+}
+
+/// The voice sent to the phone, measured at the monitor of its Bluetooth sink (what the phone gets, after any
+/// echo cancelling), until `stop` is set. Without the sink (the voice is not over hands-free) nothing is measured.
+fn meter_sent(address: Option<String>, stop: std::sync::Arc<std::sync::atomic::AtomicBool>) {
+    use gstreamer as gst;
+    use gstreamer::prelude::*;
+    use gstreamer_app as gst_app;
+    use std::sync::atomic::Ordering::Relaxed;
+    if gst::init().is_err() {
+        return;
+    }
+    let mut sink = None;
+    for _ in 0..20 {
+        if stop.load(Relaxed) {
+            return;
+        }
+        let list = std::process::Command::new("pactl")
+            .env("LC_ALL", "C")
+            .args(["list", "short", "sinks"])
+            .output()
+            .ok()
+            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+            .unwrap_or_default();
+        sink = bt_sink(&list, address.as_deref());
+        if sink.is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    let Some(sink) = sink else { return };
+    let Ok(p) = gst::parse::launch(&format!(
+        "pulsesrc device={sink}.monitor client-name=\"Otsvet meter\" buffer-time=40000 latency-time=20000 ! \
+         audioconvert ! audioresample ! audio/x-raw,format=F32LE,channels=1,rate=16000 ! \
+         appsink name=m sync=false max-buffers=4 drop=true"
+    )) else {
+        return;
+    };
+    let Some(m) = p
+        .downcast_ref::<gst::Bin>()
+        .and_then(|b| b.by_name("m"))
+        .and_then(|e| e.downcast::<gst_app::AppSink>().ok())
+    else {
+        return;
+    };
+    if p.set_state(gst::State::Playing).is_err() {
+        return;
+    }
+    while !stop.load(Relaxed) {
+        let Some(sample) = m.try_pull_sample(gst::ClockTime::from_mseconds(200)) else { continue };
+        let Some(buf) = sample.buffer() else { continue };
+        let Ok(map) = buf.map_readable() else { continue };
+        let s: Vec<f32> = map.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect();
+        set(&SENT, shown(&s));
+    }
+    let _ = p.set_state(gst::State::Null);
+    set(&SENT, 0.0);
+}
+
+/// The phone's Bluetooth sink in `pactl list short sinks`: `bluez_output.<address with _>...`; without an address
+/// the only one.
+pub fn bt_sink(list: &str, address: Option<&str>) -> Option<String> {
+    let all: Vec<&str> = list
+        .lines()
+        .filter_map(|l| l.split('\t').nth(1))
+        .filter(|n| n.starts_with("bluez_output."))
+        .collect();
+    match address {
+        Some(a) => {
+            let a = a.replace(':', "_").to_uppercase();
+            all.into_iter().find(|n| n.to_uppercase().contains(&a)).map(String::from)
+        }
+        None if all.len() == 1 => Some(all[0].to_string()),
+        None => None,
+    }
+}
+
+/// Sets its flag when dropped: the meter of the voice sent ends with [`keep`], however it returns.
+struct Stop(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for Stop {
+    fn drop(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 /// For as long as `stop` is not sent nor dropped, keeps the voice of the call of the phone at `address` (its
 /// Bluetooth address; None: the only call stream there is) at [`TARGET`]. Waits up to 10 s for the call's stream:
 /// a call whose voice stays on the phone has none, and this ends. Needs pactl (pipewire-pulse) and GStreamer's
 /// pulsesrc and pulsesink; without them the voice plays as it comes.
 pub async fn keep(address: Option<String>, mut stop: tokio::sync::oneshot::Receiver<()>) {
+    let metering = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let _metered = Stop(metering.clone());
+    {
+        let (a, m) = (address.clone(), metering.clone());
+        std::thread::spawn(move || meter_sent(a, m));
+    }
     let mut index = None;
     for _ in 0..20 {
         if let Some(list) = pactl(&["list", "sink-inputs"]).await {
@@ -443,6 +556,7 @@ async fn run(stop: &mut tokio::sync::oneshot::Receiver<()>) -> Result<(f64, f64)
             got = rx.recv() => {
                 let Some(mut s) = got else { break };
                 chain.run(&mut s);
+                set(&HEARD, shown(&s));
                 most = most.max(chain.agc);
                 let bytes: Vec<u8> = s.iter().flat_map(|v| v.to_le_bytes()).collect();
                 if src.push_buffer(gst::Buffer::from_slice(bytes)).is_err() {
@@ -454,6 +568,7 @@ async fn run(stop: &mut tokio::sync::oneshot::Receiver<()>) -> Result<(f64, f64)
     }
     let _ = input.set_state(gst::State::Null);
     let _ = output.set_state(gst::State::Null);
+    set(&HEARD, 0.0);
     drop(rx);
     let _ = puller.join();
     Ok((most, chain.limited))
@@ -586,6 +701,25 @@ mod tests {
     }
 
     /// A full-scale 1 kHz sine is BS.1770's −3.01 LUFS.
+    #[test]
+    fn the_shown_level_is_0_at_minus_60_db_and_1_at_full_scale() {
+        assert_eq!(shown(&[]), 0.0);
+        assert_eq!(shown(&[0.0; 160]), 0.0);
+        assert!((shown(&[1.0, -1.0, 1.0, -1.0]) - 1.0).abs() < 1e-6);
+        assert!((shown(&[0.031_622_8; 160]) - 0.5).abs() < 0.01); // -30 dB
+        assert_eq!(shown(&[0.0005; 160]), 0.0); // -66 dB
+    }
+
+    #[test]
+    fn the_phones_bluetooth_sink_is_found_by_its_address() {
+        let list = "52\talsa_output.pci-0000_00_1f.3.analog-stereo\tPipeWire\ts16le 2ch 48000Hz\tRUNNING\n\
+                    77\tbluez_output.AA_BB_CC_DD_EE_01.1\tPipeWire\ts16le 1ch 16000Hz\tRUNNING\n";
+        assert_eq!(bt_sink(list, Some("AA_BB_CC_DD_EE_01")).as_deref(), Some("bluez_output.AA_BB_CC_DD_EE_01.1"));
+        assert_eq!(bt_sink(list, Some("aa:bb:cc:dd:ee:01")).as_deref(), Some("bluez_output.AA_BB_CC_DD_EE_01.1"));
+        assert_eq!(bt_sink(list, None).as_deref(), Some("bluez_output.AA_BB_CC_DD_EE_01.1"));
+        assert_eq!(bt_sink(list, Some("11_22_33_44_55_66")), None);
+    }
+
     #[test]
     fn the_meter_is_bs1770() {
         let s: Vec<f32> = (0..RATE * 3)

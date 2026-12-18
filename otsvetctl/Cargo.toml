@@ -1,0 +1,12 @@
+[package]
+name = "otsvetctl"
+description = "Otsvet from the terminal: phones, pairing, calls"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+zbus = { workspace = true }
+tokio = { workspace = true }
+serde_json = "1"
+serde = "1"

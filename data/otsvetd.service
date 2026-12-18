@@ -1,0 +1,11 @@
+[Unit]
+Description=Otsvet: the phone on this computer
+After=pipewire.service
+
+[Service]
+ExecStart=%h/.local/bin/otsvetd
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target

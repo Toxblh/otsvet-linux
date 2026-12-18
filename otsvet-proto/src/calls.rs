@@ -386,9 +386,12 @@ impl CallsBt {
         }
     }
 
-    pub fn check() -> CallsBt {
+    /// A check, with the computer's adapter (`addr`) when it is known: a phone paired with it some other way (in
+    /// its settings, or by another app) knows then which device it is asked about.
+    pub fn check(addr: Option<&str>) -> CallsBt {
         CallsBt {
             do_: Some("check".into()),
+            addr: addr.map(|a| a.to_ascii_uppercase()),
             ..Default::default()
         }
     }
@@ -779,7 +782,8 @@ mod tests {
         assert_eq!(refused.refusal(), "the phone's person said no");
         let built = [
             ("pair", CallsBt::pair("00:1a:7d:da:71:13", "Linux Laptop")),
-            ("check", CallsBt::check()),
+            ("check", CallsBt::check(None)),
+            ("check-addr", CallsBt::check(Some("00:1a:7d:da:71:13"))),
             ("bonded", CallsBt::state("bonded")),
             ("connected", CallsBt::connected(true)),
             ("failed", CallsBt::failed("refused", "")),

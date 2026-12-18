@@ -184,6 +184,16 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// When each call (`phone/call`) was first seen talking, Unix ms.
+static SINCE: std::sync::LazyLock<Mutex<HashMap<String, u64>>> = std::sync::LazyLock::new(Mutex::default);
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
 /// Where the choice of the experimental voice is kept.
 fn voice_file() -> Option<std::path::PathBuf> {
     crate::config_dir().ok().map(|d| d.join("call-voice"))
@@ -309,10 +319,9 @@ impl Hub {
         })
     }
 
-    /// Asks every paired receiver listed, once since it was listed (`again`: every one anew), whether it is a phone
-    /// with calls for this computer: the TLS probe, which shows nothing there.
+    /// Subscribes to every paired phone listed, once since it was listed (`again`: every one anew).
     async fn look(&self, again: bool) {
-        let (Some(st), Some(me)) = (&self.0.st, &self.0.me) else {
+        let (Some(st), Some(_)) = (&self.0.st, &self.0.me) else {
             return;
         };
         let ids: Vec<String> = st.lock().await.found.keys().cloned().collect();
@@ -341,22 +350,10 @@ impl Hub {
             let Some(t) = self.target(&id).await else {
                 continue;
             };
-            let asked = crate::probe_over(
-                t.addr,
-                t.ifname.as_deref(),
-                Some((me.as_ref(), t.pin)),
-                &self.0.sender_id,
-                &self.0.host,
-                OPEN_WITHIN,
-            );
-            match tokio::time::timeout(OPEN_WITHIN, asked).await {
-                Ok(Ok(w)) if w["calls"].is_object() => self.offer(&id),
-                Ok(Ok(_)) => {}
-                // Not reached this time: asked again at the next look.
-                _ => {
-                    lock(&self.0.probed).remove(&id);
-                }
-            }
+            // Every paired Otsvet phone is one for calls: its session's welcome tells how it stands (a probe's
+            // welcome carries no `calls`, PROTOCOL.md 2).
+            let _ = t;
+            self.offer(&id);
         }
     }
 
@@ -758,6 +755,7 @@ impl Hub {
         };
         if let Some(rx) = start {
             tokio::spawn(level::keep(address, rx));
+            tokio::spawn(self.clone().meters(id.to_string()));
         }
         // A call ringing in: this computer rings too, where it is set to tell of calls.
         let ringing = now.calls.iter().any(|c| c.state == proto::RINGING);
@@ -797,6 +795,16 @@ impl Hub {
 
     /// Brings the notifications of phone `id` in line with its `calls`: one for each ringing call, with Answer and
     /// Decline, gone when it rings no more; one that stays for a missed call.
+    /// Whether the call window runs in this session (it owns `dev.otsvet.Call`).
+    async fn window_runs(&self) -> bool {
+        let Some(conn) = lock(&self.0.dbus).clone() else { return false };
+        let Ok(d) = zbus::fdo::DBusProxy::new(&conn).await else { return false };
+        match zbus::names::BusName::try_from("dev.otsvet.Call") {
+            Ok(n) => d.name_has_owner(n).await.unwrap_or(false),
+            Err(_) => false,
+        }
+    }
+
     async fn notes(&self, id: &str, calls: &[Call]) {
         let (name, caps) = lock(&self.0.phones)
             .get(id)
@@ -811,9 +819,12 @@ impl Hub {
                 .collect();
             gone.iter().filter_map(|k| notes.remove(k)).collect()
         };
+        // The call window (otsvet-call) shows a call ringing in itself, with its buttons: no notification then.
+        let window = self.window_runs().await;
         let wanted: Vec<(&Call, Note)> = calls
             .iter()
             .filter_map(|c| Some((c, note(&name, c, &caps)?)))
+            .filter(|(_, n)| !(window && n.ringing))
             .filter(|(c, _)| !lock(&self.0.notes).contains_key(&(id.to_string(), c.id.clone())))
             .collect();
         if stale.is_empty() && wanted.is_empty() {
@@ -1175,6 +1186,15 @@ impl Hub {
     }
 
     /// The phone's answer to `calls_bt` `check`.
+    /// The address of this computer's adapter the phone `id` is paired with (BlueZ, by its device's path).
+    async fn adapter_of(&self, id: &str) -> Option<String> {
+        let device = lock(&self.0.phones).get(id)?.bt_device.clone()?;
+        let (adapter, _) = device.rsplit_once("/dev_")?;
+        let system = lock(&self.0.system).clone()?;
+        let p = zbus::Proxy::new(&system, "org.bluez", adapter.to_string(), "org.bluez.Adapter1").await.ok()?;
+        p.get_property::<String>("Address").await.ok().filter(|a| !a.is_empty())
+    }
+
     async fn phone_bt(&self, id: &str) -> Result<CallsBt, String> {
         let mut rx = {
             let mut phones = lock(&self.0.phones);
@@ -1189,7 +1209,8 @@ impl Hub {
             p.bt = Some(tx);
             rx
         };
-        let sent = self.cmd(id, CallsBt::check().to_value(), Wait::Sent).await;
+        let addr = self.adapter_of(id).await;
+        let sent = self.cmd(id, CallsBt::check(addr.as_deref()).to_value(), Wait::Sent).await;
         let answer = tokio::time::timeout(CHECK, async {
             while let Some(v) = rx.recv().await {
                 let m = CallsBt::read(&v);
@@ -1272,6 +1293,10 @@ impl Hub {
             let dump = self.pw_dump().await;
             check::pipewire(dump.as_ref().map_err(String::as_str), &address)
         };
+        // Found by its name: its path is kept, for the check to tell the phone which adapter it is paired with.
+        if let (Ok(Some(d)), Some(p)) = (&device, lock(&self.0.phones).get_mut(id)) {
+            p.bt_device.get_or_insert_with(|| d.path.clone());
+        }
         let said = self.phone_bt(id).await;
         let steps = [
             check::bluetooth(device.as_ref().map(Option::as_ref).map_err(|e| *e)),
@@ -1324,6 +1349,29 @@ impl Hub {
         }
     }
 
+    /// While the call of phone `id` has its voice here: the levels of the voice heard and the voice sent, 25 times a
+    /// second, for a window to draw (`Levels`).
+    async fn meters(self, id: String) {
+        let Some(conn) = lock(&self.0.dbus).clone() else {
+            return;
+        };
+        let Ok(e) = SignalEmitter::new(&conn, PATH) else { return };
+        let mut quiet = 0;
+        loop {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            if !lock(&self.0.levels).contains_key(&id) {
+                let _ = Api::levels(&e, &id, 0.0, 0.0).await;
+                return;
+            }
+            let (heard, sent) = level::meters();
+            // Silence is said once, not 25 times a second.
+            quiet = if heard == 0.0 && sent == 0.0 { quiet + 1 } else { 0 };
+            if quiet < 2 {
+                let _ = Api::levels(&e, &id, heard, sent).await;
+            }
+        }
+    }
+
     async fn changed(&self) {
         let Some(conn) = lock(&self.0.dbus).clone() else {
             return;
@@ -1359,6 +1407,8 @@ impl Hub {
         let (_, hands) = self.hands().await;
         let phones = lock(&self.0.phones);
         let mut rows = Vec::new();
+        let mut since = lock(&SINCE);
+        let mut seen = std::collections::HashSet::new();
         for (id, p) in phones.iter() {
             for c in &p.calls {
                 let over_net = p.voice.as_ref().is_some_and(|(v, _)| v == &c.id);
@@ -1393,9 +1443,17 @@ impl Hub {
                         row[k] = json!(v);
                     }
                 }
+                // When the talk began (Unix ms), as first seen here: a window shows how long it goes.
+                let key = format!("{id}/{}", c.id);
+                if shown == proto::ACTIVE || shown == proto::HELD {
+                    let t = *since.entry(key.clone()).or_insert_with(now_ms);
+                    row["since"] = json!(t);
+                }
+                seen.insert(key);
                 rows.push(row);
             }
         }
+        since.retain(|k, _| seen.contains(k));
         Value::Array(rows).to_string()
     }
 
@@ -2073,7 +2131,7 @@ fn failed<T>(r: Result<T, String>) -> fdo::Result<T> {
 #[interface(name = "dev.otsvet.Calls1")]
 impl Api {
     /// Every call of every phone, a JSON array: `phone`, `phone_name`, `id`, `state`, `dir`, `end`, `number`,
-    /// `name`, `line`, `muted`, `voice` (`hfp`, `luch` or `phone`) and `voice_detail`.
+    /// `name`, `line`, `muted`, `voice` (`hfp`, `otsvet` or `phone`) and `voice_detail`.
     async fn calls(&self) -> String {
         self.0.calls_json().await
     }
@@ -2155,7 +2213,7 @@ impl Api {
     }
 
     /// Experimental, off by default: a call answered over Otsvet has its voice carried over Otsvet too, with a phone
-    /// that can (`voice` lists `luch`). Kept in `~/.config/luch/call-voice`.
+    /// that can (`voice` lists `otsvet`). Kept in `~/.config/otsvet/call-voice`.
     #[zbus(property)]
     fn voice_over_net(&self) -> bool {
         self.0 .0.voice_on.load(Ordering::Relaxed)
@@ -2166,12 +2224,17 @@ impl Api {
         self.0 .0.voice_on.store(on, Ordering::Relaxed);
         if let Some(f) = voice_file() {
             let _ = if on {
-                std::fs::write(f, "luch\n")
+                std::fs::write(f, "otsvet\n")
             } else {
                 std::fs::remove_file(f)
             };
         }
     }
+
+    /// The loudness of the call's voice of phone `phone` as heard (`heard`) and as sent (`sent`), each 0 (silence) to 1
+    /// (full scale), by its RMS over the last 40 ms on a dB scale from -60 dB. Only while the voice is here.
+    #[zbus(signal)]
+    async fn levels(e: &SignalEmitter<'_>, phone: &str, heard: f64, sent: f64) -> zbus::Result<()>;
 
     /// The calls changed: `calls` is what `Calls` would say now.
     #[zbus(signal)]
