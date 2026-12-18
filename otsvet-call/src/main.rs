@@ -628,6 +628,20 @@ impl Ui {
         });
     }
 
+    /// A tel: or callto: link: the dialer's keypad with its number typed, to call with the green button.
+    fn open_link(self: &Rc<Ui>, link: &str) {
+        let n = model::number_of_link(link).unwrap_or_default();
+        eprintln!("otsvet-call: a link opened, {} digits", n.chars().filter(char::is_ascii_digit).count());
+        if self.st.borrow().shown.is_some() {
+            // A call is on: the link waits on nothing; the window comes up with the call.
+            return;
+        }
+        self.open_dialer();
+        for c in n.chars() {
+            self.type_number(Some(&c.to_string()));
+        }
+    }
+
     /// Calls the number on the dialer's keypad.
     fn call_number(&self) {
         let n = model::dialable(&self.st.borrow().number);
@@ -1070,8 +1084,7 @@ fn main() -> glib::ExitCode {
                 }
                 "--call" => {
                     let link = it.next().cloned().unwrap_or_default();
-                    u.st.borrow_mut().to_dial = Some(model::number_of_link(&link).unwrap_or_default());
-                    u.render();
+                    u.open_link(&link);
                     shown = true;
                 }
                 "--demo" => {
@@ -1143,8 +1156,7 @@ fn main() -> glib::ExitCode {
                     return glib::ExitCode::SUCCESS;
                 }
                 link if link.starts_with("tel:") || link.starts_with("callto:") => {
-                    u.st.borrow_mut().to_dial = Some(model::number_of_link(link).unwrap_or_default());
-                    u.render();
+                    u.open_link(link);
                     shown = true;
                 }
                 _ => {}
