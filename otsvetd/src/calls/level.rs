@@ -361,14 +361,19 @@ fn meter_sent(address: Option<String>, stop: std::sync::Arc<std::sync::atomic::A
         if stop.load(Relaxed) {
             return;
         }
-        let list = std::process::Command::new("pactl")
-            .env("LC_ALL", "C")
-            .args(["list", "short", "sinks"])
-            .output()
-            .ok()
-            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
-            .unwrap_or_default();
-        sink = bt_sink(&list, address.as_deref());
+        let run = |args: &[&str]| {
+            std::process::Command::new("pactl")
+                .env("LC_ALL", "C")
+                .args(args)
+                .output()
+                .ok()
+                .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+                .unwrap_or_default()
+        };
+        // PipeWire's own hands-free records the microphone into a stream of the phone's (`bluez_output.…`): that
+        // source is what is sent. A Bluetooth sink (oFono's way): its monitor.
+        sink = bt_mic(&run(&["list", "source-outputs"]), &run(&["list", "short", "sources"]), address.as_deref())
+            .or_else(|| bt_sink(&run(&["list", "short", "sinks"]), address.as_deref()).map(|s| format!("{s}.monitor")));
         if sink.is_some() {
             break;
         }
@@ -376,7 +381,7 @@ fn meter_sent(address: Option<String>, stop: std::sync::Arc<std::sync::atomic::A
     }
     let Some(sink) = sink else { return };
     let Ok(p) = gst::parse::launch(&format!(
-        "pulsesrc device={sink}.monitor client-name=\"Otsvet meter\" buffer-time=40000 latency-time=20000 ! \
+        "pulsesrc device={sink} client-name=\"Otsvet meter\" buffer-time=40000 latency-time=20000 ! \
          audioconvert ! audioresample ! audio/x-raw,format=F32LE,channels=1,rate=16000 ! \
          appsink name=m sync=false max-buffers=4 drop=true"
     )) else {
@@ -401,6 +406,64 @@ fn meter_sent(address: Option<String>, stop: std::sync::Arc<std::sync::atomic::A
     }
     let _ = p.set_state(gst::State::Null);
     set(&SENT, 0.0);
+}
+
+/// The source the phone's Bluetooth stream records from (`pactl list source-outputs`, then its name in
+/// `pactl list short sources`): the microphone whose sound goes to the phone.
+pub fn bt_mic(outputs: &str, sources: &str, address: Option<&str>) -> Option<String> {
+    let want = address.map(|a| a.replace(':', "_").to_uppercase());
+    let mut found = Vec::new();
+    for block in outputs.split("Source Output #").skip(1) {
+        let field = |k: &str| {
+            block
+                .lines()
+                .find_map(|l| l.trim().strip_prefix(k).map(|v| v.trim().trim_matches('"').to_string()))
+        };
+        let (Some(name), Some(src)) = (field("node.name = "), field("Source:")) else { continue };
+        if !name.starts_with("bluez_output.") {
+            continue;
+        }
+        if want.as_ref().is_some_and(|a| !name.to_uppercase().contains(a)) {
+            continue;
+        }
+        found.push(src);
+    }
+    let [src] = found.as_slice() else { return None };
+    sources.lines().find_map(|l| {
+        let mut f = l.split('\t');
+        (f.next() == Some(src.as_str())).then(|| f.next().map(String::from)).flatten()
+    })
+}
+
+/// The index of the phone's Bluetooth stream that records this computer's microphone (`bluez_output.…` among
+/// `pactl list source-outputs`).
+pub fn bt_send_index(outputs: &str, address: Option<&str>) -> Option<u32> {
+    let want = address.map(|a| a.replace(':', "_").to_uppercase());
+    let found: Vec<u32> = outputs
+        .split("Source Output #")
+        .skip(1)
+        .filter(|b| {
+            b.lines().any(|l| {
+                l.trim().strip_prefix("node.name = ").is_some_and(|n| {
+                    let n = n.trim_matches('"');
+                    n.starts_with("bluez_output.") && want.as_ref().is_none_or(|a| n.to_uppercase().contains(a))
+                })
+            })
+        })
+        .filter_map(|b| b.lines().next()?.trim().parse().ok())
+        .collect();
+    match found.as_slice() {
+        [one] => Some(*one),
+        _ => None,
+    }
+}
+
+/// Mutes (`on`) or unmutes what this computer sends to the phone in a call over hands-free: nothing of its
+/// microphone leaves while muted, whatever the phone does with its own mute. False when there is no such stream.
+pub async fn mute_sent(address: Option<&str>, on: bool) -> bool {
+    let Some(list) = pactl(&["list", "source-outputs"]).await else { return false };
+    let Some(i) = bt_send_index(&list, address) else { return false };
+    pactl(&["set-source-output-mute", &i.to_string(), if on { "1" } else { "0" }]).await.is_some()
 }
 
 /// The phone's Bluetooth sink in `pactl list short sinks`: `bluez_output.<address with _>...`; without an address
@@ -467,6 +530,12 @@ pub async fn keep(address: Option<String>, mut stop: tokio::sync::oneshot::Recei
         return;
     };
     eprintln!("[otsvetd] calls: the call's voice, stream #{index}, to -14 LUFS");
+    // Where the voice is played: the default output as it is before the null sink comes (a policy may otherwise
+    // put the stream on the null sink itself, and nothing is heard).
+    let out = pactl(&["get-default-sink"])
+        .await
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty() && s != SINK);
     let Some(module) = pactl(&[
         "load-module",
         "module-null-sink",
@@ -483,7 +552,7 @@ pub async fn keep(address: Option<String>, mut stop: tokio::sync::oneshot::Recei
         .await
         .is_some();
     let worked = if moved {
-        run(&mut stop).await
+        run(&mut stop, out.as_deref()).await
     } else {
         Err("the call's stream could not be moved".into())
     };
@@ -498,7 +567,7 @@ pub async fn keep(address: Option<String>, mut stop: tokio::sync::oneshot::Recei
 }
 
 /// The two pipelines and the chain between them, until `stop`. The most the AGC raised and the limiter took.
-async fn run(stop: &mut tokio::sync::oneshot::Receiver<()>) -> Result<(f64, f64), String> {
+async fn run(stop: &mut tokio::sync::oneshot::Receiver<()>, out: Option<&str>) -> Result<(f64, f64), String> {
     use gstreamer as gst;
     use gstreamer::prelude::*;
     use gstreamer_app as gst_app;
@@ -511,8 +580,9 @@ async fn run(stop: &mut tokio::sync::oneshot::Receiver<()>) -> Result<(f64, f64)
     .map_err(|_| "no pulsesrc")?;
     let output = gst::parse::launch(&format!(
         "appsrc name=out format=time is-live=true do-timestamp=true caps={caps} ! audioconvert ! \
-         pulsesink client-name=Otsvet buffer-time=40000 latency-time=10000 \
-         stream-properties=\"props,media.role=phone,media.name=Call,application.name=Otsvet\""
+         pulsesink {device} client-name=Otsvet buffer-time=40000 latency-time=10000 \
+         stream-properties=\"props,media.role=phone,media.name=Call,application.name=Otsvet\"",
+        device = out.map(|o| format!("device={o}")).unwrap_or_default()
     ))
     .map_err(|_| "no pulsesink")?;
     let sink = input
@@ -708,6 +778,28 @@ mod tests {
         assert!((shown(&[1.0, -1.0, 1.0, -1.0]) - 1.0).abs() < 1e-6);
         assert!((shown(&[0.031_622_8; 160]) - 0.5).abs() < 0.01); // -30 dB
         assert_eq!(shown(&[0.0005; 160]), 0.0); // -66 dB
+    }
+
+    #[test]
+    fn the_microphone_sent_to_the_phone_is_the_source_its_stream_records_from() {
+        let outputs = "Source Output #1155\n\tDriver: PipeWire\n\tSource: 1145\n\tProperties:\n\t\tnode.name = \"GNOME Settings\"\n\
+                       Source Output #1840\n\tDriver: PipeWire\n\tSource: 1147\n\tProperties:\n\t\tmedia.name = \"Pixel 10\"\n\
+                       \t\tnode.name = \"bluez_output.64_9D_38_BE_B7_AE.1\"\n";
+        let sources = "1145\talsa_output.speaker.monitor\tPipeWire\ts32le 2ch 48000Hz\tRUNNING\n\
+                       1147\talsa_input.mic1\tPipeWire\ts32le 2ch 48000Hz\tRUNNING\n";
+        assert_eq!(bt_mic(outputs, sources, Some("64_9D_38_BE_B7_AE")).as_deref(), Some("alsa_input.mic1"));
+        assert_eq!(bt_mic(outputs, sources, None).as_deref(), Some("alsa_input.mic1"));
+        assert_eq!(bt_mic(outputs, sources, Some("11_22_33_44_55_66")), None);
+        assert_eq!(bt_mic("", sources, None), None);
+    }
+
+    #[test]
+    fn the_stream_sent_to_the_phone_is_found_to_mute_it() {
+        let outputs = "Source Output #1155\n\tSource: 1145\n\t\tnode.name = \"GNOME Settings\"\n\
+                       Source Output #1840\n\tSource: 1147\n\t\tnode.name = \"bluez_output.64_9D_38_BE_B7_AE.1\"\n";
+        assert_eq!(bt_send_index(outputs, Some("64_9D_38_BE_B7_AE")), Some(1840));
+        assert_eq!(bt_send_index(outputs, None), Some(1840));
+        assert_eq!(bt_send_index(outputs, Some("11_22_33_44_55_66")), None);
     }
 
     #[test]

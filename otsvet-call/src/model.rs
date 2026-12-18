@@ -85,6 +85,12 @@ pub struct Words {
     pub decline: &'static str,
     pub call: &'static str,
     pub no_phone: &'static str,
+    pub search: &'static str,
+    pub call_to: &'static str,
+    pub incoming_short: &'static str,
+    pub outgoing_short: &'static str,
+    pub missed_short: &'static str,
+    pub nothing_found: &'static str,
 }
 
 const EN: Words = Words {
@@ -102,6 +108,12 @@ const EN: Words = Words {
     decline: "Decline",
     call: "Call",
     no_phone: "No phone paired: otsvetctl pair",
+    search: "Name or number",
+    call_to: "Call",
+    incoming_short: "incoming",
+    outgoing_short: "outgoing",
+    missed_short: "missed",
+    nothing_found: "Nobody found",
 };
 
 const RU: Words = Words {
@@ -119,6 +131,12 @@ const RU: Words = Words {
     decline: "Отклонить",
     call: "Позвонить",
     no_phone: "Нет сопряжённого телефона: otsvetctl pair",
+    search: "Имя или номер",
+    call_to: "Позвонить",
+    incoming_short: "входящий",
+    outgoing_short: "исходящий",
+    missed_short: "пропущенный",
+    nothing_found: "Никого не нашлось",
 };
 
 const UK: Words = Words {
@@ -136,6 +154,12 @@ const UK: Words = Words {
     decline: "Відхилити",
     call: "Зателефонувати",
     no_phone: "Немає спареного телефону: otsvetctl pair",
+    search: "Ім'я або номер",
+    call_to: "Зателефонувати",
+    incoming_short: "вхідний",
+    outgoing_short: "вихідний",
+    missed_short: "пропущений",
+    nothing_found: "Нікого не знайдено",
 };
 
 fn lang_of(vars: &[Option<String>]) -> &'static Words {
@@ -194,6 +218,69 @@ pub fn note(s: &Shown) -> Option<String> {
         parts.push(format!("+{} {}", s.others, w.more));
     }
     (!parts.is_empty()).then(|| parts.join(" · "))
+}
+
+/// One row of the dialer: who, the number to call, and a line under them.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Row {
+    pub title: String,
+    pub named: bool,
+    pub number: String,
+    pub sub: String,
+}
+
+/// The dialer's rows for `query` from `FindContacts` (`found`), or the recent calls (`recent`) when it is empty:
+/// a number typed comes first as itself; a recent number is listed once, newest first. `when` writes a time.
+pub fn rows(query: &str, found: &[Value], recent: &[Value], when: &dyn Fn(i64) -> String) -> Vec<Row> {
+    let w = words();
+    let mut out = Vec::new();
+    let typed = dialable(query);
+    if !typed.is_empty() && typed.len() * 2 >= query.trim().len() {
+        out.push(Row { title: typed.clone(), named: false, number: typed, sub: w.call_to.into() });
+    }
+    let s = |v: &Value, k: &str| v[k].as_str().filter(|x| !x.is_empty()).map(String::from);
+    if query.trim().is_empty() {
+        let mut seen = std::collections::HashSet::new();
+        for r in recent {
+            let Some(number) = s(r, "number") else { continue };
+            if !seen.insert(dialable(&number)) {
+                continue;
+            }
+            let how = match (r["dir"].as_str(), r["end"].as_str()) {
+                (_, Some("missed")) => w.missed_short,
+                (Some("out"), _) => w.outgoing_short,
+                _ => w.incoming_short,
+            };
+            let at = r["at"].as_i64().map(when).unwrap_or_default();
+            let name = s(r, "name");
+            out.push(Row {
+                title: name.clone().unwrap_or_else(|| number.clone()),
+                named: name.is_some(),
+                sub: [if name.is_some() { number.clone() } else { String::new() }, how.to_string(), at]
+                    .into_iter()
+                    .filter(|x| !x.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(" · "),
+                number,
+            });
+        }
+    } else {
+        for c in found {
+            let Some(number) = s(c, "number") else { continue };
+            if out.iter().any(|r| dialable(&r.number) == dialable(&number)) {
+                continue;
+            }
+            let name = s(c, "name");
+            out.push(Row {
+                title: name.clone().unwrap_or_else(|| number.clone()),
+                named: name.is_some(),
+                sub: [Some(number.clone()), s(c, "kind")].into_iter().flatten().collect::<Vec<_>>().join(" · "),
+                number,
+            });
+        }
+    }
+    out.truncate(40);
+    out
 }
 
 /// Only the keys a phone dials or sends as tones.
@@ -293,6 +380,30 @@ mod tests {
         assert_eq!(number_of_link("tel:*100#").as_deref(), Some("*100#"));
         assert_eq!(number_of_link("tel:"), None);
         assert_eq!(number_of_link("tel:abc"), None);
+    }
+
+    #[test]
+    fn the_dialer_lists_recent_numbers_once_and_contacts_found() {
+        let when = |t: i64| format!("t{t}");
+        let recent = vec![
+            json!({"number": "+15550100", "name": "Alice", "dir": "in", "end": "answered", "at": 3}),
+            json!({"number": "+1 555 0100", "name": "Alice", "dir": "out", "end": "answered", "at": 2}),
+            json!({"number": "+15550177", "dir": "in", "end": "missed", "at": 1}),
+        ];
+        let r = rows("", &[], &recent, &when);
+        assert_eq!(r.len(), 2);
+        assert_eq!((r[0].title.as_str(), r[0].named, r[0].number.as_str()), ("Alice", true, "+15550100"));
+        assert_eq!(r[0].sub, format!("+15550100 · {} · t3", words().incoming_short));
+        assert_eq!((r[1].title.as_str(), r[1].named), ("+15550177", false));
+        assert_eq!(r[1].sub, format!("{} · t1", words().missed_short));
+        let found = vec![json!({"name": "Bob", "number": "+15550111", "kind": "mobile"}), json!({"name": "No number"})];
+        let r = rows("bo", &found, &recent, &when);
+        assert_eq!(r, vec![Row { title: "Bob".into(), named: true, number: "+15550111".into(), sub: "+15550111 · mobile".into() }]);
+        // A number typed is offered first, and not again from the contacts.
+        let found = vec![json!({"name": "Bob", "number": "+15550111"}), json!({"name": "Eve", "number": "+15550112"})];
+        let r = rows("+15550111", &found, &[], &when);
+        assert_eq!(r.iter().map(|r| r.title.as_str()).collect::<Vec<_>>(), ["+15550111", "Eve"]);
+        assert_eq!(r[0].sub, words().call_to);
     }
 
     #[test]

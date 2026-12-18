@@ -59,6 +59,10 @@ struct State {
     typed: String,
     /// A demo call (`--demo`): nothing goes to otsvetd.
     demo: bool,
+    /// The dialer is open: search the contacts, the recent calls, a number.
+    dialer: bool,
+    /// The newest search asked; older answers are dropped.
+    asked: u32,
 }
 
 struct Ui {
@@ -77,6 +81,11 @@ struct Ui {
     answer: gtk::Button,
     call: gtk::Button,
     cancel: gtk::Button,
+    top: gtk::Box,
+    buttons: gtk::Box,
+    dialer: gtk::Box,
+    search: gtk::SearchEntry,
+    list: gtk::ListBox,
     st: RefCell<State>,
     bus: RefCell<Option<gio::DBusConnection>>,
 }
@@ -204,11 +213,29 @@ impl Ui {
             buttons.append(b);
         }
 
+        // The dialer: a name or a number, the contacts found or the recent calls; a row calls.
+        let search = gtk::SearchEntry::builder().placeholder_text(w.search).hexpand(true).build();
+        let list = gtk::ListBox::builder()
+            .selection_mode(gtk::SelectionMode::None)
+            .css_classes(["boxed-list"])
+            .build();
+        let scroll = gtk::ScrolledWindow::builder()
+            .hscrollbar_policy(gtk::PolicyType::Never)
+            .min_content_height(320)
+            .max_content_height(320)
+            .child(&list)
+            .build();
+        let dialer = gtk::Box::new(gtk::Orientation::Vertical, 12);
+        dialer.append(&search);
+        dialer.append(&scroll);
+        dialer.set_visible(false);
+
         let root = gtk::Box::new(gtk::Orientation::Vertical, 16);
         root.add_css_class("otsvet-call");
         root.append(&top);
         root.append(&keypad);
         root.append(&buttons);
+        root.append(&dialer);
         // The whole window drags, as a header bar would.
         let handle = gtk::WindowHandle::new();
         handle.set_child(Some(&root));
@@ -230,6 +257,11 @@ impl Ui {
             answer,
             call,
             cancel,
+            top,
+            buttons,
+            dialer,
+            search,
+            list,
             st: RefCell::new(State {
                 heard: VecDeque::from(vec![0.0; BARS]),
                 sent: VecDeque::from(vec![0.0; BARS]),
@@ -279,6 +311,29 @@ impl Ui {
             });
         }
         ui.window.add_controller(typing);
+        {
+            let u = Rc::downgrade(&ui);
+            ui.search.connect_search_changed(move |_| {
+                if let Some(u) = u.upgrade() {
+                    u.find();
+                }
+            });
+            let u = Rc::downgrade(&ui);
+            // Enter calls the first row.
+            ui.search.connect_activate(move |_| {
+                if let Some(u) = u.upgrade() {
+                    if let Some(r) = u.list.row_at_index(0) {
+                        r.activate();
+                    }
+                }
+            });
+            let u = Rc::downgrade(&ui);
+            ui.search.connect_stop_search(move |_| {
+                if let Some(u) = u.upgrade() {
+                    u.window.set_visible(false);
+                }
+            });
+        }
 
         let u = Rc::downgrade(&ui);
         ui.keys.connect_toggled(move |b| {
@@ -324,6 +379,9 @@ impl Ui {
 
     /// Calls `method` on otsvetd with `args`; an error is shown for a while.
     fn send(self: &Ui, method: &'static str, args: glib::Variant) {
+        if self.st.borrow().demo {
+            return;
+        }
         if self.st.borrow().demo {
             return;
         }
@@ -402,6 +460,99 @@ impl Ui {
         self.render();
     }
 
+    /// Opens the dialer, with the recent calls until something is typed.
+    fn open_dialer(self: &Rc<Ui>) {
+        self.st.borrow_mut().dialer = true;
+        self.search.set_text("");
+        self.render();
+        self.find();
+        self.window.present();
+        self.search.grab_focus();
+    }
+
+    /// Asks otsvetd for what the search finds (or the recent calls) and lists it.
+    fn find(self: &Rc<Ui>) {
+        let q = self.search.text().to_string();
+        let n = {
+            let mut st = self.st.borrow_mut();
+            st.asked += 1;
+            st.asked
+        };
+        let Some(bus) = self.bus.borrow().clone() else {
+            self.list_rows(&q, &[], &[]);
+            return;
+        };
+        let weak = Rc::downgrade(self);
+        glib::spawn_future_local(async move {
+            let ask = |m: &'static str, args: glib::Variant| {
+                let bus = bus.clone();
+                async move {
+                    bus.call_future(Some(BUS), PATH, IFACE, m, Some(&args), Some(glib::VariantTy::new("(s)").unwrap()), gio::DBusCallFlags::NONE, 5_000)
+                        .await
+                        .ok()
+                        .and_then(|v| v.get::<(String,)>())
+                        .and_then(|(s,)| serde_json::from_str::<Vec<serde_json::Value>>(&s).ok())
+                        .unwrap_or_default()
+                }
+            };
+            let (found, recent) = if q.trim().is_empty() {
+                (Vec::new(), ask("RecentCalls", (String::new(),).to_variant()).await)
+            } else {
+                (ask("FindContacts", (String::new(), q.clone(), 30u32).to_variant()).await, Vec::new())
+            };
+            let Some(me) = weak.upgrade() else { return };
+            if me.st.borrow().asked != n {
+                return;
+            }
+            me.list_rows(&q, &found, &recent);
+        });
+    }
+
+    fn list_rows(self: &Rc<Ui>, q: &str, found: &[serde_json::Value], recent: &[serde_json::Value]) {
+        while let Some(r) = self.list.first_child() {
+            self.list.remove(&r);
+        }
+        let today = glib::DateTime::now_local().ok().map(|d| d.format("%F").map(|s| s.to_string()).unwrap_or_default());
+        let when = |t: i64| {
+            let Ok(d) = glib::DateTime::from_unix_local(t) else { return String::new() };
+            let day = d.format("%F").map(|s| s.to_string()).unwrap_or_default();
+            let f = if Some(day) == today { "%H:%M" } else { "%e %b, %H:%M" };
+            d.format(f).map(|s| s.trim().to_string()).unwrap_or_default()
+        };
+        let rows = model::rows(q, found, recent, &when);
+        if rows.is_empty() {
+            let r = adw::ActionRow::builder().title(words().nothing_found).css_classes(["dim-label"]).build();
+            self.list.append(&r);
+            return;
+        }
+        for row in rows {
+            let r = adw::ActionRow::builder()
+                .title(glib::markup_escape_text(&row.title).as_str())
+                .subtitle(glib::markup_escape_text(&row.sub).as_str())
+                .activatable(true)
+                .build();
+            let avatar = adw::Avatar::new(36, Some(&row.title), row.named);
+            r.add_prefix(&avatar);
+            let b = gtk::Button::from_icon_name("call-start-symbolic");
+            b.add_css_class("flat");
+            b.add_css_class("circular");
+            b.set_valign(gtk::Align::Center);
+            b.set_tooltip_text(Some(words().call));
+            r.add_suffix(&b);
+            let (me, number) = (Rc::downgrade(self), row.number.clone());
+            let call = move || {
+                let Some(u) = me.upgrade() else { return };
+                u.st.borrow_mut().dialer = false;
+                u.st.borrow_mut().to_dial = Some(number.clone());
+                u.dial();
+            };
+            let c = call.clone();
+            r.connect_activated(move |_| c());
+            b.connect_clicked(move |_| call());
+            self.list.append(&r);
+        }
+    }
+
     /// `Calls` as otsvetd says it now.
     fn calls_now(&self, rows: &[serde_json::Value]) {
         let shown = model::pick(rows);
@@ -417,6 +568,7 @@ impl Ui {
             if shown.is_some() {
                 st.ended_until = None;
                 st.to_dial = None;
+                st.dialer = false;
             }
             st.shown = shown.clone();
             was
@@ -454,7 +606,7 @@ impl Ui {
             st.sent.truncate(BARS);
             if st.ended_until.is_some_and(|t| Instant::now() > t) {
                 st.ended_until = None;
-                if st.shown.is_none() && st.to_dial.is_none() {
+                if st.shown.is_none() && st.to_dial.is_none() && !st.dialer {
                     drop(st);
                     self.window.set_visible(false);
                     self.render();
@@ -533,6 +685,10 @@ impl Ui {
                 self.keypad.set_reveal_child(false);
                 self.keys.set_active(false);
             }
+            let dialer = st.dialer && shown.is_none() && st.to_dial.is_none();
+            self.dialer.set_visible(dialer);
+            self.top.set_visible(!dialer);
+            self.buttons.set_visible(!dialer);
         }
         self.render_text();
     }
@@ -549,7 +705,9 @@ impl Ui {
         } else {
             adw::AccentColor::Green
         };
-        let sent = other.to_rgba();
+        // Muted: what the microphone hears is drawn grey, for nothing of it leaves.
+        let muted = st.shown.as_ref().is_some_and(|s| s.muted);
+        let sent = if muted { gdk::RGBA::new(0.55, 0.55, 0.58, 1.0) } else { other.to_rgba() };
         let mid = w / 2.0;
         let step = (mid - 3.0) / BARS as f64;
         let bar = (step * 0.5).clamp(2.0, 4.0);
@@ -566,7 +724,7 @@ impl Ui {
                     color.red() as f64,
                     color.green() as f64,
                     color.blue() as f64,
-                    if *v > 0.02 { fade } else { 0.35 * fade },
+                    if *v > 0.02 { fade * if muted && dir > 0.0 { 0.45 } else { 1.0 } } else { 0.35 * fade },
                 );
                 cr.move_to(x, h / 2.0 - len);
                 cr.line_to(x, h / 2.0 + len);
@@ -581,6 +739,9 @@ fn on_bus(ui: &Rc<Ui>, bus: gio::DBusConnection) {
     let u = Rc::downgrade(ui);
     let calls = move |s: &str| {
         if let (Some(u), Ok(serde_json::Value::Array(rows))) = (u.upgrade(), serde_json::from_str(s)) {
+            if u.st.borrow().demo {
+                return;
+            }
             u.calls_now(&rows);
         }
     };
@@ -595,6 +756,9 @@ fn on_bus(ui: &Rc<Ui>, bus: gio::DBusConnection) {
     #[allow(deprecated)]
     bus.signal_subscribe(Some(BUS), Some(IFACE), Some("Levels"), Some(PATH), None, gio::DBusSignalFlags::NONE, move |_, _, _, _, _, p| {
         if let (Some(u), Some((_, heard, sent))) = (u.upgrade(), p.get::<(String, f64, f64)>()) {
+            if u.st.borrow().demo {
+                return;
+            }
             u.levels(heard, sent);
         }
     });
@@ -645,8 +809,10 @@ fn demo(ui: &Rc<Ui>, ringing: bool) {
         let t = start.elapsed().as_secs_f64();
         // Two people taking turns, each with syllables.
         let syll = |t: f64, f: f64| ((t * f).sin().abs() * (0.6 + 0.4 * (t * 1.7 * f).sin())).max(0.0);
-        let them = if (t / 3.0) as u64 % 2 == 0 { syll(t, 7.0) * 0.8 } else { 0.0 };
-        let me = if (t / 3.0) as u64 % 2 == 1 { syll(t, 6.0) * 0.7 } else { 0.0 };
+        // Both at once for a moment at the start, so that a picture shows the two halves.
+        let both = t < 2.6;
+        let them = if both || (t / 3.0) as u64 % 2 == 0 { syll(t, 7.0) * 0.8 } else { 0.0 };
+        let me = if both || (t / 3.0) as u64 % 2 == 1 { syll(t + 0.3, 6.0) * 0.7 } else { 0.0 };
         u.levels(them, me);
         glib::ControlFlow::Continue
     });
@@ -714,6 +880,26 @@ fn main() -> glib::ExitCode {
                     demo(&u, false);
                     shown = true;
                 }
+                "--demo-dialer" => {
+                    u.st.borrow_mut().demo = true;
+                    u.st.borrow_mut().dialer = true;
+                    u.render();
+                    let recent = vec![
+                        serde_json::json!({"number": "+15550100", "name": "Alice Example", "dir": "in", "end": "answered", "at": glib::DateTime::now_local().map(|d| d.to_unix()).unwrap_or(0) - 3600}),
+                        serde_json::json!({"number": "+15550177", "dir": "in", "end": "missed", "at": 1797500000}),
+                        serde_json::json!({"number": "+15550111", "name": "Bob Builder", "dir": "out", "end": "answered", "at": 1797400000}),
+                    ];
+                    u.list_rows("", &[], &recent);
+                    shown = true;
+                }
+                "--demo-muted" => {
+                    demo(&u, false);
+                    if let Some(s) = u.st.borrow_mut().shown.as_mut() {
+                        s.muted = true;
+                    }
+                    u.render();
+                    shown = true;
+                }
                 "--demo-ringing" => {
                     demo(&u, true);
                     shown = true;
@@ -752,8 +938,11 @@ fn main() -> glib::ExitCode {
                 _ => {}
             }
         }
+        let service = args.iter().any(|a| a == "--service");
         if shown || u.st.borrow().shown.is_some() {
             u.window.present();
+        } else if !service {
+            u.open_dialer();
         }
         glib::ExitCode::SUCCESS
     });

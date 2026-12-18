@@ -106,6 +106,8 @@ struct Phone {
     caps: WelcomeCalls,
     calls: Vec<Call>,
     muted: bool,
+    /// Muted on this computer (the stream sent to the phone), until the calls end.
+    muted_here: bool,
     connected: bool,
     cmd: mpsc::Sender<Ask>,
     /// The call whose voice runs over Otsvet, and its streams.
@@ -372,6 +374,7 @@ impl Hub {
                     caps: WelcomeCalls::default(),
                     calls: Vec::new(),
                     muted: false,
+                    muted_here: false,
                     connected: false,
                     cmd: tx,
                     voice: None,
@@ -718,7 +721,10 @@ impl Hub {
             let mut phones = lock(&self.0.phones);
             let Some(p) = phones.get_mut(id) else { return };
             let before = std::mem::replace(&mut p.calls, now.calls.clone());
-            p.muted = now.muted.unwrap_or(false);
+            if now.calls.iter().all(|c| c.ended()) {
+                p.muted_here = false;
+            }
+            p.muted = now.muted.unwrap_or(false) || p.muted_here;
             let live = |c: &str| now.calls.iter().any(|n| n.id == c && !n.ended());
             p.hfp.retain(|c| live(c));
             let over = p.voice.as_ref().is_some_and(|(c, _)| !live(c));
@@ -1904,7 +1910,22 @@ impl Hub {
     pub async fn mute(&self, phone: &str, on: bool) -> Result<(), String> {
         let id = self.phone(phone, "", |c| !c.ended())?;
         let caps = self.caps(&id)?;
-        self.luch(&id, &caps, CallCmd::mute(on)).await
+        // The voice over hands-free comes from this computer's microphone: muted here, so that nothing leaves.
+        let address = lock(&self.0.phones)
+            .get(&id)
+            .and_then(|p| p.bt_device.as_deref()?.rsplit_once("dev_").map(|(_, a)| a.to_string()));
+        let here = !cfg!(test) && level::mute_sent(address.as_deref(), on).await;
+        let there = self.luch(&id, &caps, CallCmd::mute(on)).await;
+        if here {
+            if let Some(p) = lock(&self.0.phones).get_mut(&id) {
+                p.muted = on;
+                p.muted_here = on;
+            }
+            eprintln!("[otsvetd] calls: the microphone sent to the phone {}", if on { "muted" } else { "on again" });
+            self.changed().await;
+            return Ok(());
+        }
+        there
     }
 
     // ---------- the experimental voice over Otsvet ----------
