@@ -1,0 +1,92 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/Toxblh/otsvet-android/blob/main/protocol/schema/welcome.json",
+  "title": "Welcome",
+  "description": "The phone's answer to hello (PROTOCOL.md 2).",
+  "type": "object",
+  "required": [
+    "t",
+    "v",
+    "id",
+    "name"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "t": {
+      "const": "welcome"
+    },
+    "v": {
+      "const": 1
+    },
+    "id": {
+      "$ref": "common.json#/$defs/id"
+    },
+    "name": {
+      "description": "The phone's name for people (\"Pixel 8\").",
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 200
+    },
+    "model": {
+      "description": "The device's model.",
+      "type": "string"
+    },
+    "app": {
+      "description": "The program and its version (\"otsvet-android/0.1.0\").",
+      "type": "string"
+    },
+    "calls": {
+      "description": "Calls (PROTOCOL.md 5): only in the welcome of a paired computer; mode off until the phone's person switches calls on for it.",
+      "type": "object",
+      "required": [
+        "v",
+        "can"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "v": {
+          "const": 1
+        },
+        "mode": {
+          "description": "off (nothing of calls), notify (the card and Decline), voice (everything, the voice over Bluetooth).",
+          "enum": [
+            "off",
+            "notify",
+            "voice"
+          ]
+        },
+        "can": {
+          "description": "The call_cmd dos the phone carries out now.",
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "enum": [
+              "answer",
+              "decline",
+              "hangup",
+              "dial",
+              "tones",
+              "mute"
+            ]
+          }
+        },
+        "voice": {
+          "description": "How the voice can travel besides the phone itself: otsvet is the experimental call_voice. HFP is not listed: the computer finds it.",
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "enum": [
+              "otsvet"
+            ]
+          }
+        },
+        "bt_name": {
+          "description": "The phone's Bluetooth name, when it may read it.",
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 248
+        }
+      }
+    }
+  }
+}

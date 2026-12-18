@@ -1,0 +1,31 @@
+[package]
+name = "otsvetd"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+otsvet-proto = { workspace = true, features = ["crypt"] }
+zbus.workspace = true
+tokio.workspace = true
+serde_json = "1"
+serde = { version = "1", features = ["derive"] }
+uuid = { version = "1", features = ["v4"] }
+libc = "0.2"
+futures-util = "0.3"
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+rcgen = "0.13.2"
+ring = "0.17"
+base64 = "0.22"
+socket2 = { version = "0.6.5", features = ["all"] }
+# mDNS: the phones' _otsvet._tcp found, this computer's _otsvet-pc._tcp announced. Pure Rust, beside Avahi.
+mdns-sd = "0.13"
+# The call's voice kept at a common loudness (calls/level.rs), the ringing (calls/ring.rs), the voice over Otsvet
+# (calls/voice.rs).
+gstreamer = "0.25.4"
+gstreamer-app = { version = "0.25.2", features = ["v1_20"] }
+
+[dev-dependencies]
+otsvet-proto = { workspace = true, features = ["schema", "crypt"] }
+tokio = { workspace = true, features = ["test-util"] }
+zbus = { workspace = true, features = ["p2p"] }

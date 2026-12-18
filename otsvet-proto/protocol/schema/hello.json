@@ -1,0 +1,52 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/Toxblh/otsvet-android/blob/main/protocol/schema/hello.json",
+  "title": "Hello",
+  "description": "The computer's first line on the control channel (PROTOCOL.md 2). A phone ignores fields it does not know.",
+  "type": "object",
+  "required": [
+    "t",
+    "v",
+    "id",
+    "name"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "t": {
+      "const": "hello"
+    },
+    "v": {
+      "const": 1
+    },
+    "id": {
+      "$ref": "common.json#/$defs/id"
+    },
+    "name": {
+      "description": "The computer's name for people (\"Linux Laptop\").",
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 200
+    },
+    "app": {
+      "description": "The program and its version (\"otsvetd/0.1.0\").",
+      "type": "string"
+    },
+    "want": {
+      "description": "calls: the calls and their pushes (PROTOCOL.md 5).",
+      "type": "array",
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "pattern": "^[a-z_]+$"
+      }
+    },
+    "probe": {
+      "description": "Who is there: answered, nothing kept.",
+      "type": "boolean"
+    },
+    "pair": {
+      "description": "The computer has no pin for this phone: pair even if known (PROTOCOL.md 3).",
+      "type": "boolean"
+    }
+  }
+}

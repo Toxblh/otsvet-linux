@@ -1,0 +1,19 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/Toxblh/otsvet-android/blob/main/protocol/schema/common.json",
+  "title": "Common",
+  "description": "Definitions the other schemas share.",
+  "$defs": {
+    "id": {
+      "description": "A device's id: a random UUID made once and kept (PROTOCOL.md 1).",
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64
+    },
+    "port": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 65535
+    }
+  }
+}
