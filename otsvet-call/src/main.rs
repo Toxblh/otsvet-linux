@@ -195,6 +195,8 @@ impl Ui {
         top.append(&avatar);
         top.append(&texts);
         top.append(&wave);
+        // Under the window's buttons in the corner, not beside them: the name and the number keep their width.
+        top.set_margin_top(20);
 
         // The keypad, above the buttons.
         let typed = gtk::Label::builder().css_classes(["typed", "numeric"]).ellipsize(gtk::pango::EllipsizeMode::Start).build();
@@ -290,7 +292,19 @@ impl Ui {
         // The whole window drags, as a header bar would.
         let handle = gtk::WindowHandle::new();
         handle.set_child(Some(&root));
-        window.set_content(Some(&handle));
+        // The window's own close button (as the desktop lays it out), in the corner: it hides the window, a call
+        // goes on and brings it back.
+        let controls = gtk::WindowControls::builder()
+            .side(gtk::PackType::End)
+            .halign(gtk::Align::End)
+            .valign(gtk::Align::Start)
+            .margin_top(6)
+            .margin_end(6)
+            .build();
+        let overlay = gtk::Overlay::new();
+        overlay.set_child(Some(&handle));
+        overlay.add_overlay(&controls);
+        window.set_content(Some(&overlay));
 
         let ui = Rc::new(Ui {
             window,
