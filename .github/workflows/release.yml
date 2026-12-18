@@ -1,0 +1,79 @@
+name: Release
+
+# A tag v* builds the programs and puts them, with the units, the desktop entry, the GNOME extension and install.sh,
+# in a tarball on a draft release: it is looked at and published by hand.
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  service:
+    name: otsvetd and otsvetctl (x86_64, glibc 2.35+)
+    # The oldest Ubuntu runner: the service runs on older systems than the window needs.
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo build --locked --release -p otsvetd -p otsvetctl
+      - uses: actions/upload-artifact@v4
+        with:
+          name: service
+          path: |
+            target/release/otsvetd
+            target/release/otsvetctl
+
+  window:
+    name: otsvet-call (x86_64, GTK 4.14+, libadwaita 1.6+)
+    runs-on: ubuntu-24.04
+    container: fedora:latest
+    steps:
+      - run: dnf install -y --setopt=install_weak_deps=False git gcc rust cargo gtk4-devel libadwaita-devel
+      - uses: actions/checkout@v4
+      - run: cargo build --locked --release -p otsvet-call
+      - uses: actions/upload-artifact@v4
+        with:
+          name: window
+          path: target/release/otsvet-call
+
+  tarball:
+    needs: [service, window]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: built
+      - name: Tarball
+        id: pack
+        run: |
+          v="${GITHUB_REF_NAME}"
+          case "$v" in v*) ;; *) v="v$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)-dev" ;; esac
+          d="otsvet-linux-$v-x86_64"
+          mkdir -p "$d/bin"
+          install -m 755 built/service/otsvetd built/service/otsvetctl built/window/otsvet-call "$d/bin/"
+          cp -r data gnome-extension install.sh README.md README.ru.md LICENSE PROTOCOL.md "$d/"
+          tar -czf "$d.tar.gz" "$d"
+          sha256sum "$d.tar.gz" > "$d.tar.gz.sha256"
+          echo "name=$d" >> "$GITHUB_OUTPUT"
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+      - name: Draft release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 || \
+            gh release create "$GITHUB_REF_NAME" --draft --title "Otsvet for Linux $GITHUB_REF_NAME" \
+              --notes "Unpack and run \`./install.sh\` (it installs the programs in bin/ for this user). x86_64; the call window needs GTK 4.14+ and libadwaita 1.6+."
+          gh release upload "$GITHUB_REF_NAME" "${{ steps.pack.outputs.name }}.tar.gz" "${{ steps.pack.outputs.name }}.tar.gz.sha256" --clobber
+      - uses: actions/upload-artifact@v4
+        if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
+        with:
+          name: ${{ steps.pack.outputs.name }}
+          path: ${{ steps.pack.outputs.name }}.tar.gz

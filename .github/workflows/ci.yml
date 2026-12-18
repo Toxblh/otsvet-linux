@@ -1,0 +1,46 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    name: Tests (otsvet-proto, otsvetd, otsvetctl)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: GStreamer
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
+            gstreamer1.0-plugins-base gstreamer1.0-plugins-good
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --locked
+
+  call-window:
+    name: Call window (GTK 4, libadwaita)
+    runs-on: ubuntu-24.04
+    # Ubuntu 24.04 has libadwaita 1.5; the window needs 1.6.
+    container: fedora:latest
+    steps:
+      - name: Toolchain and GTK
+        run: dnf install -y --setopt=install_weak_deps=False git gcc rust cargo gtk4-devel libadwaita-devel
+      - uses: actions/checkout@v4
+      - run: cargo test --locked -p otsvet-call
+      - run: cargo build --locked --release -p otsvet-call
+
+  extension:
+    name: GNOME extension (syntax)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: |
+          for f in gnome-extension/*/extension.js; do cp "$f" /tmp/x.mjs; node --check /tmp/x.mjs; done
+          for f in gnome-extension/*/metadata.json; do python3 -m json.tool "$f" > /dev/null; done

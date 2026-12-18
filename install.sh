@@ -3,9 +3,15 @@
 # handler of tel: and callto: links. Needs Rust, GStreamer, GTK 4 and libadwaita (their -devel packages).
 set -e
 cd "$(dirname "$0")"
-cargo build --release -p otsvetd -p otsvetctl -p otsvet-call
+# A release's tarball carries the programs built (bin/); from the source they are built here.
+if [ -x bin/otsvetd ] && [ -x bin/otsvetctl ] && [ -x bin/otsvet-call ]; then
+    built=bin
+else
+    cargo build --release -p otsvetd -p otsvetctl -p otsvet-call
+    built=target/release
+fi
 mkdir -p ~/.local/bin ~/.config/systemd/user ~/.local/share/applications
-for b in otsvetd otsvetctl otsvet-call; do install -m 755 "target/release/$b" ~/.local/bin/"$b.new"; mv ~/.local/bin/"$b.new" ~/.local/bin/"$b"; done
+for b in otsvetd otsvetctl otsvet-call; do install -m 755 "$built/$b" ~/.local/bin/"$b.new"; mv ~/.local/bin/"$b.new" ~/.local/bin/"$b"; done
 install -m 644 data/otsvetd.service data/otsvet-call.service ~/.config/systemd/user/
 # The full path: a desktop whose PATH lacks ~/.local/bin would not list the entry, and tel: links would not open it.
 sed "s|^Exec=otsvet-call|Exec=$HOME/.local/bin/otsvet-call|" data/dev.otsvet.Call.desktop > ~/.local/share/applications/dev.otsvet.Call.desktop
