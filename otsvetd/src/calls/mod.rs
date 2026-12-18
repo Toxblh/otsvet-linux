@@ -982,10 +982,9 @@ impl Hub {
             (p.name.clone(), p.caps.bt_name.clone())
         };
         let (_, hands) = self.hands().await;
-        // Only the phone's own gateway counts: another phone's link is not this one's.
-        if hands.gateways.iter().any(|g| {
-            matches!((g.name.as_deref(), bt.as_deref()), (Some(a), Some(b)) if a.trim().eq_ignore_ascii_case(b.trim()))
-        }) {
+        // The phone's gateway found as calls find it (plan::gateway: by its name, or the only one there is): its
+        // voice comes here already, nothing to offer. Only another phone's link is not this one's.
+        if plan::gateway(&hands, bt.as_deref()).is_some() {
             return;
         }
         if let Some(p) = lock(&self.0.phones).get_mut(id) {
