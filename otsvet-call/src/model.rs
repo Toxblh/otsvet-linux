@@ -99,7 +99,7 @@ pub struct Words {
 const EN: Words = Words {
     unknown: "Unknown caller",
     incoming: "Incoming call",
-    calling: "Calling…",
+    calling: "Calling",
     on_hold: "On hold",
     ended: "Call ended",
     on_phone: "voice on the phone",
@@ -125,7 +125,7 @@ const EN: Words = Words {
 const RU: Words = Words {
     unknown: "Неизвестный номер",
     incoming: "Входящий вызов",
-    calling: "Вызов…",
+    calling: "Вызов",
     on_hold: "На удержании",
     ended: "Вызов завершён",
     on_phone: "звук на телефоне",
@@ -151,7 +151,7 @@ const RU: Words = Words {
 const UK: Words = Words {
     unknown: "Невідомий номер",
     incoming: "Вхідний виклик",
-    calling: "Виклик…",
+    calling: "Виклик",
     on_hold: "На утриманні",
     ended: "Виклик завершено",
     on_phone: "звук на телефоні",
@@ -201,14 +201,14 @@ pub fn words() -> &'static Words {
 pub fn subtitle(s: &Shown, now_ms: u64) -> String {
     let w = words();
     let mut parts: Vec<String> = Vec::new();
+    if let Some(n) = &s.number {
+        parts.push(n.clone());
+    }
     match s.state.as_str() {
         "ringing" => parts.push(w.incoming.into()),
         "dialing" => parts.push(w.calling.into()),
         "held" => parts.push(w.on_hold.into()),
         _ => {}
-    }
-    if let Some(n) = &s.number {
-        parts.push(n.clone());
     }
     if parts.is_empty() && !s.phone_name.is_empty() {
         parts.push(s.phone_name.clone());

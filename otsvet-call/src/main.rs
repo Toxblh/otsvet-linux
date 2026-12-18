@@ -59,6 +59,8 @@ struct State {
     error: Option<(String, Instant)>,
     /// Tones typed in this call.
     typed: String,
+    /// Keys pressed while the call was still being dialled: sent as tones once it is answered.
+    pending: String,
     /// A demo call (`--demo`): nothing goes to otsvetd.
     demo: bool,
     /// The dialer is open: search the contacts, the recent calls, a number.
@@ -164,9 +166,11 @@ impl Ui {
             .max_width_chars(20)
             .css_classes(["call-name"])
             .build();
+        // The number is never cut: the line wraps when it does not fit.
         let sub = gtk::Label::builder()
             .xalign(0.0)
-            .ellipsize(gtk::pango::EllipsizeMode::End)
+            .wrap(true)
+            .wrap_mode(gtk::pango::WrapMode::WordChar)
             .css_classes(["dim-label", "numeric"])
             .build();
         let note = gtk::Label::builder()
@@ -558,6 +562,13 @@ impl Ui {
             return;
         }
         let Some(s) = st.shown.clone() else { return };
+        if s.state == "dialing" {
+            st.typed.push_str(d);
+            st.pending.push_str(d);
+            drop(st);
+            self.render();
+            return;
+        }
         if s.state != "active" {
             return;
         }
@@ -739,6 +750,7 @@ impl Ui {
             let was = st.shown.clone();
             if shown.as_ref().map(|s| (&s.phone, &s.call)) != was.as_ref().map(|s| (&s.phone, &s.call)) {
                 st.typed.clear();
+                st.pending.clear();
             }
             if was.is_some() && shown.is_none() {
                 st.ended_until = Some(Instant::now() + Duration::from_millis(1600));
@@ -753,6 +765,13 @@ impl Ui {
         };
         if shown.is_none() {
             self.keys.set_active(false);
+        }
+        // Answered: the keys pressed while it was dialled go now.
+        if let Some(s) = shown.as_ref().filter(|s| s.state == "active") {
+            let tones = std::mem::take(&mut self.st.borrow_mut().pending);
+            if !tones.is_empty() {
+                self.send("SendTones", (s.phone.clone(), s.call.clone(), tones).to_variant());
+            }
         }
         self.render();
         // Up when a call starts or rings; it stays where it was put otherwise.
@@ -851,14 +870,15 @@ impl Ui {
             self.decline.set_visible(ringing);
             self.answer.set_visible(ringing);
             self.mute.set_visible(live);
-            self.keys.set_visible(live && state == "active");
+            self.keys.set_visible(matches!(state, "active" | "dialing"));
             self.hang_up.set_visible(live);
             self.call.set_visible(dialing_out);
             self.cancel.set_visible(dialing_out);
             self.call.set_sensitive(st.to_dial.as_ref().is_some_and(|n| !n.is_empty()));
             self.mute.set_active(shown.is_some_and(|s| s.muted));
             // The voice only while it is talked here.
-            self.wave.set_visible(shown.is_some_and(|s| s.voice != "phone" && s.state != "ringing"));
+            // The voice only once it is talked: while dialling or ringing it is flat and takes the number's room.
+            self.wave.set_visible(shown.is_some_and(|s| s.voice != "phone" && matches!(s.state.as_str(), "active" | "held")));
             if !live {
                 self.keypad.set_reveal_child(false);
                 self.keys.set_active(false);
@@ -971,13 +991,13 @@ async fn ask(bus: &gio::DBusConnection, then: &impl Fn(&str)) {
 }
 
 /// `--demo`: a call that talks, with voices made up, to look at the window without a phone.
-fn demo(ui: &Rc<Ui>, ringing: bool) {
+fn demo(ui: &Rc<Ui>, state: &str) {
     {
         let mut st = ui.st.borrow_mut();
         st.demo = true;
     }
     ui.calls_now(&[serde_json::json!({
-        "phone": "demo", "phone_name": "Pixel 8", "id": "1", "state": if ringing { "ringing" } else { "active" },
+        "phone": "demo", "phone_name": "Pixel 8", "id": "1", "state": state,
         "name": "Alice Example", "number": "+1 555 0100", "since": now_ms() - 27_000, "muted": false, "voice": "hfp"
     })]);
     let u = Rc::downgrade(ui);
@@ -1055,7 +1075,7 @@ fn main() -> glib::ExitCode {
                     shown = true;
                 }
                 "--demo" => {
-                    demo(&u, false);
+                    demo(&u, "active");
                     shown = true;
                 }
                 "--demo-keypad" => {
@@ -1081,15 +1101,19 @@ fn main() -> glib::ExitCode {
                     shown = true;
                 }
                 "--demo-muted" => {
-                    demo(&u, false);
+                    demo(&u, "active");
                     if let Some(s) = u.st.borrow_mut().shown.as_mut() {
                         s.muted = true;
                     }
                     u.render();
                     shown = true;
                 }
+                "--demo-dialing" => {
+                    demo(&u, "dialing");
+                    shown = true;
+                }
                 "--demo-ringing" => {
-                    demo(&u, true);
+                    demo(&u, "ringing");
                     shown = true;
                 }
                 "--shot" => {
