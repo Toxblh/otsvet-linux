@@ -89,6 +89,7 @@ struct Ui {
     answer: gtk::Button,
     call: gtk::Button,
     cancel: gtk::Button,
+    controls: gtk::WindowControls,
     top: gtk::Box,
     buttons: gtk::Box,
     dialer: gtk::Box,
@@ -195,8 +196,6 @@ impl Ui {
         top.append(&avatar);
         top.append(&texts);
         top.append(&wave);
-        // Under the window's buttons in the corner, not beside them: the name and the number keep their width.
-        top.set_margin_top(20);
 
         // The keypad, above the buttons.
         let typed = gtk::Label::builder().css_classes(["typed", "numeric"]).ellipsize(gtk::pango::EllipsizeMode::Start).build();
@@ -292,8 +291,8 @@ impl Ui {
         // The whole window drags, as a header bar would.
         let handle = gtk::WindowHandle::new();
         handle.set_child(Some(&root));
-        // The window's own close button (as the desktop lays it out), in the corner: it hides the window, a call
-        // goes on and brings it back.
+        // The window's own buttons (as the desktop lays them out), in the corner, only while no call is on: a call
+        // is not closed, it is hung up.
         let controls = gtk::WindowControls::builder()
             .side(gtk::PackType::End)
             .halign(gtk::Align::End)
@@ -304,6 +303,7 @@ impl Ui {
         let overlay = gtk::Overlay::new();
         overlay.set_child(Some(&handle));
         overlay.add_overlay(&controls);
+        controls.set_visible(false);
         window.set_content(Some(&overlay));
 
         let ui = Rc::new(Ui {
@@ -322,6 +322,7 @@ impl Ui {
             answer,
             call,
             cancel,
+            controls,
             top,
             buttons,
             dialer,
@@ -444,6 +445,17 @@ impl Ui {
             });
         }
         ui.window.add_controller(typing);
+        {
+            // While a call is on, the window stays (Alt+F4 too): the call is ended with its red button.
+            let u = Rc::downgrade(&ui);
+            ui.window.connect_close_request(move |_| {
+                if u.upgrade().is_some_and(|u| u.st.borrow().shown.is_some()) {
+                    glib::Propagation::Stop
+                } else {
+                    glib::Propagation::Proceed
+                }
+            });
+        }
         {
             let u = Rc::downgrade(&ui);
             ui.search.connect_search_changed(move |_| {
@@ -912,6 +924,7 @@ impl Ui {
                 self.keys.set_active(false);
             }
             let dialer = st.dialer && shown.is_none() && st.to_dial.is_none();
+            self.controls.set_visible(shown.is_none());
             self.dialer.set_visible(dialer);
             self.top.set_visible(!dialer);
             self.buttons.set_visible(!dialer);
@@ -1081,6 +1094,19 @@ fn main() -> glib::ExitCode {
                 }
             });
             *ui.borrow_mut() = Some(u);
+        });
+    }
+    {
+        // Activated (the shell's call entry, the desktop): the call when one is on, the dialer otherwise.
+        let ui = ui.clone();
+        app.connect_activate(move |_| {
+            if let Some(u) = ui.borrow().clone() {
+                if u.st.borrow().shown.is_some() {
+                    u.window.present();
+                } else {
+                    u.open_dialer();
+                }
+            }
         });
     }
     let held = Rc::new(RefCell::new(None::<gio::ApplicationHoldGuard>));

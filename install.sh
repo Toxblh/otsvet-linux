@@ -14,6 +14,15 @@ xdg-mime default dev.otsvet.Call.desktop x-scheme-handler/tel x-scheme-handler/c
 # GNOME asks [Added Associations] before the default: Otsvet first there too (another handler, e.g. GSConnect, kept after it).
 gio mime x-scheme-handler/tel dev.otsvet.Call.desktop >/dev/null 2>&1 || true
 gio mime x-scheme-handler/callto dev.otsvet.Call.desktop >/dev/null 2>&1 || true
+# GNOME: the call window above every other window (an app cannot ask for it on Wayland). A new extension is seen by
+# the shell from the next login.
+if command -v gnome-extensions >/dev/null; then
+    rm -rf ~/.local/share/gnome-shell/extensions/otsvet@toxblh.github.io
+    mkdir -p ~/.local/share/gnome-shell/extensions
+    cp -r gnome-extension/otsvet@toxblh.github.io ~/.local/share/gnome-shell/extensions/
+    gnome-extensions enable otsvet@toxblh.github.io 2>/dev/null ||
+        gsettings set org.gnome.shell enabled-extensions "$(python3 -c 'import ast,sys; l=ast.literal_eval(sys.argv[1]); u="otsvet@toxblh.github.io"; print(l if u in l else l+[u])' "$(gsettings get org.gnome.shell enabled-extensions | sed "s/^@as //")")"
+fi
 systemctl --user daemon-reload
 systemctl --user enable --now otsvetd.service otsvet-call.service
 systemctl --user restart otsvetd.service otsvet-call.service

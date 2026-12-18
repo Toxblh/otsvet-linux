@@ -1,0 +1,8 @@
+{
+  "uuid": "otsvet@toxblh.github.io",
+  "name": "Otsvet",
+  "description": "The call window above every window; the call now first in the notification list, with mute and hang up.",
+  "shell-version": ["46", "47", "48", "49", "50", "51"],
+  "url": "https://github.com/Toxblh/otsvet-linux",
+  "version-name": "0.1.0"
+}

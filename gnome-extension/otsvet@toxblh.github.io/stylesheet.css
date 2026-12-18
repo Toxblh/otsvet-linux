@@ -1,0 +1,11 @@
+.otsvet-pill {
+    background-color: #26a269;
+    color: #ffffff;
+    border-radius: 99px;
+    padding: 2px 10px;
+    spacing: 6px;
+}
+.otsvet-pill-ringing { background-color: #2ec27e; }
+.otsvet-pill-held { background-color: #77767b; }
+.otsvet-pill-icon { icon-size: 14px; color: #ffffff; }
+.otsvet-pill-label { font-weight: bold; font-feature-settings: "tnum"; color: #ffffff; }
