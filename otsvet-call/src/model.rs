@@ -91,6 +91,9 @@ pub struct Words {
     pub outgoing_short: &'static str,
     pub missed_short: &'static str,
     pub nothing_found: &'static str,
+    pub keypad_tab: &'static str,
+    pub contacts_tab: &'static str,
+    pub erase: &'static str,
 }
 
 const EN: Words = Words {
@@ -114,6 +117,9 @@ const EN: Words = Words {
     outgoing_short: "outgoing",
     missed_short: "missed",
     nothing_found: "Nobody found",
+    keypad_tab: "Keypad",
+    contacts_tab: "Contacts",
+    erase: "Erase",
 };
 
 const RU: Words = Words {
@@ -137,6 +143,9 @@ const RU: Words = Words {
     outgoing_short: "исходящий",
     missed_short: "пропущенный",
     nothing_found: "Никого не нашлось",
+    keypad_tab: "Набрать",
+    contacts_tab: "Контакты",
+    erase: "Стереть",
 };
 
 const UK: Words = Words {
@@ -160,6 +169,9 @@ const UK: Words = Words {
     outgoing_short: "вихідний",
     missed_short: "пропущений",
     nothing_found: "Нікого не знайдено",
+    keypad_tab: "Набрати",
+    contacts_tab: "Контакти",
+    erase: "Стерти",
 };
 
 fn lang_of(vars: &[Option<String>]) -> &'static Words {
@@ -284,6 +296,14 @@ pub fn rows(query: &str, found: &[Value], recent: &[Value], when: &dyn Fn(i64) -
 }
 
 /// Only the keys a phone dials or sends as tones.
+/// Whether two numbers are the same line: their last ten digits (or all, when fewer, at least five) match.
+pub fn same_number(a: &str, b: &str) -> bool {
+    let d = |s: &str| s.chars().filter(char::is_ascii_digit).collect::<String>();
+    let (a, b) = (d(a), d(b));
+    let n = a.len().min(b.len()).min(10);
+    n >= 5 && a[a.len() - n..] == b[b.len() - n..] && (n == 10 || a.len() == b.len())
+}
+
 pub fn dialable(s: &str) -> String {
     s.chars().filter(|c| c.is_ascii_digit() || matches!(c, '*' | '#' | '+')).collect()
 }
@@ -404,6 +424,15 @@ mod tests {
         let r = rows("+15550111", &found, &[], &when);
         assert_eq!(r.iter().map(|r| r.title.as_str()).collect::<Vec<_>>(), ["+15550111", "Eve"]);
         assert_eq!(r[0].sub, words().call_to);
+    }
+
+    #[test]
+    fn numbers_are_the_same_by_their_last_ten_digits() {
+        assert!(same_number("+7 916 123-45-67", "89161234567"));
+        assert!(same_number("+15550100", "15550100"));
+        assert!(!same_number("+15550100", "5550100"));
+        assert!(!same_number("123", "123"));
+        assert!(!same_number("+79161234567", "+79161234568"));
     }
 
     #[test]

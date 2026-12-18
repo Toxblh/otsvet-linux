@@ -34,6 +34,8 @@ const CSS: &str = r#"
 .otsvet-call button.answer:hover { filter: brightness(1.08); }
 .otsvet-call button.answer:active { filter: brightness(0.92); }
 .otsvet-call togglebutton.call-button:checked { background-color: @window_fg_color; color: @window_bg_color; }
+.otsvet-call .number { font-size: 1.9em; font-weight: 300; min-height: 1.5em; }
+.otsvet-call .number-name { opacity: 0.7; min-height: 1.3em; }
 .otsvet-call .keypad button { min-width: 64px; min-height: 46px; padding: 2px 0; }
 .otsvet-call .keypad .digit { font-size: 1.35em; font-weight: 500; }
 .otsvet-call .keypad .letters { font-size: 0.62em; opacity: 0.6; letter-spacing: 1px; }
@@ -63,6 +65,10 @@ struct State {
     dialer: bool,
     /// The newest search asked; older answers are dropped.
     asked: u32,
+    /// The number typed on the dialer's keypad.
+    number: String,
+    /// The newest name looked up for it.
+    named: u32,
 }
 
 struct Ui {
@@ -86,6 +92,9 @@ struct Ui {
     dialer: gtk::Box,
     search: gtk::SearchEntry,
     list: gtk::ListBox,
+    pages: gtk::Stack,
+    number: gtk::Label,
+    number_name: gtk::Label,
     st: RefCell<State>,
     bus: RefCell<Option<gio::DBusConnection>>,
 }
@@ -225,9 +234,47 @@ impl Ui {
             .max_content_height(320)
             .child(&list)
             .build();
+        let contacts = gtk::Box::new(gtk::Orientation::Vertical, 12);
+        contacts.append(&search);
+        contacts.append(&scroll);
+
+        // The keypad page: the number typed, whose it is, the keys, erase and call.
+        let number = gtk::Label::builder()
+            .css_classes(["number", "numeric"])
+            .ellipsize(gtk::pango::EllipsizeMode::Start)
+            .selectable(false)
+            .build();
+        let number_name = gtk::Label::builder().css_classes(["number-name"]).ellipsize(gtk::pango::EllipsizeMode::End).build();
+        let dial_grid = gtk::Grid::builder()
+            .row_spacing(8)
+            .column_spacing(14)
+            .halign(gtk::Align::Center)
+            .css_classes(["keypad"])
+            .build();
+        let dial_call = round_button("call-start-symbolic", w.call, &["answer"]);
+        let erase = gtk::Button::from_icon_name("edit-clear-symbolic");
+        erase.add_css_class("flat");
+        erase.add_css_class("circular");
+        erase.set_valign(gtk::Align::Center);
+        erase.set_tooltip_text(Some(w.erase));
+        let dial_row = gtk::CenterBox::new();
+        dial_row.set_center_widget(Some(&dial_call));
+        dial_row.set_end_widget(Some(&erase));
+        dial_row.set_margin_start(64);
+        dial_row.set_margin_end(64);
+        let dial_page = gtk::Box::new(gtk::Orientation::Vertical, 8);
+        dial_page.append(&number);
+        dial_page.append(&number_name);
+        dial_page.append(&dial_grid);
+        dial_page.append(&dial_row);
+
+        let pages = gtk::Stack::builder().transition_type(gtk::StackTransitionType::Crossfade).vhomogeneous(false).build();
+        pages.add_titled(&dial_page, Some("keypad"), w.keypad_tab);
+        pages.add_titled(&contacts, Some("contacts"), w.contacts_tab);
+        let switcher = gtk::StackSwitcher::builder().stack(&pages).halign(gtk::Align::Center).build();
         let dialer = gtk::Box::new(gtk::Orientation::Vertical, 12);
-        dialer.append(&search);
-        dialer.append(&scroll);
+        dialer.append(&switcher);
+        dialer.append(&pages);
         dialer.set_visible(false);
 
         let root = gtk::Box::new(gtk::Orientation::Vertical, 16);
@@ -262,6 +309,9 @@ impl Ui {
             dialer,
             search,
             list,
+            pages,
+            number,
+            number_name,
             st: RefCell::new(State {
                 heard: VecDeque::from(vec![0.0; BARS]),
                 sent: VecDeque::from(vec![0.0; BARS]),
@@ -287,12 +337,77 @@ impl Ui {
             });
             grid.attach(&b, (i % 3) as i32, (i / 3) as i32, 1, 1);
         }
+        for (i, (d, letters)) in KEYS.iter().enumerate() {
+            let b = gtk::Button::new();
+            b.add_css_class("flat");
+            let v = gtk::Box::new(gtk::Orientation::Vertical, 0);
+            v.append(&gtk::Label::builder().label(*d).css_classes(["digit"]).build());
+            v.append(&gtk::Label::builder().label(if letters.is_empty() { " " } else { letters }).css_classes(["letters"]).build());
+            b.set_child(Some(&v));
+            b.update_property(&[gtk::accessible::Property::Label(d)]);
+            let u = Rc::downgrade(&ui);
+            let key = d.to_string();
+            b.connect_clicked(move |_| {
+                if let Some(u) = u.upgrade() {
+                    u.type_number(Some(&key));
+                }
+            });
+            // Holding 0 gives +, as on a phone.
+            if *d == "0" {
+                let hold = gtk::GestureLongPress::new();
+                let u = Rc::downgrade(&ui);
+                hold.connect_pressed(move |g, _, _| {
+                    if let Some(u) = u.upgrade() {
+                        g.set_state(gtk::EventSequenceState::Claimed);
+                        u.type_number(Some("+"));
+                    }
+                });
+                b.add_controller(hold);
+            }
+            dial_grid.attach(&b, (i % 3) as i32, (i / 3) as i32, 1, 1);
+        }
+        {
+            let u = Rc::downgrade(&ui);
+            erase.connect_clicked(move |_| {
+                if let Some(u) = u.upgrade() {
+                    u.type_number(None);
+                }
+            });
+            let u = Rc::downgrade(&ui);
+            dial_call.connect_clicked(move |_| {
+                if let Some(u) = u.upgrade() {
+                    u.call_number();
+                }
+            });
+            let u = Rc::downgrade(&ui);
+            ui.pages.connect_visible_child_name_notify(move |p| {
+                if let Some(u) = u.upgrade() {
+                    if p.visible_child_name().as_deref() == Some("contacts") {
+                        u.search.grab_focus();
+                    } else {
+                        GtkWindowExt::set_focus(&u.window, None::<&gtk::Widget>);
+                    }
+                }
+            });
+        }
         // Keys typed on the keyboard too, while the keypad is open.
         let typing = gtk::EventControllerKey::new();
         {
             let u = Rc::downgrade(&ui);
             typing.connect_key_pressed(move |_, key, _, _| {
                 let Some(u) = u.upgrade() else { return glib::Propagation::Proceed };
+                if u.dialer.is_visible() && u.pages.visible_child_name().as_deref() == Some("keypad") {
+                    match key {
+                        gdk::Key::BackSpace => u.type_number(None),
+                        gdk::Key::Return | gdk::Key::KP_Enter => u.call_number(),
+                        gdk::Key::Escape => u.window.set_visible(false),
+                        _ => match key.to_unicode() {
+                            Some(c) if c.is_ascii_digit() || "*#+".contains(c) => u.type_number(Some(&c.to_string())),
+                            _ => return glib::Propagation::Proceed,
+                        },
+                    }
+                    return glib::Propagation::Stop;
+                }
                 let Some(c) = key.to_unicode() else { return glib::Propagation::Proceed };
                 if (c.is_ascii_digit() || c == '*' || c == '#' || c == '+') && (u.keypad.reveals_child() || u.st.borrow().to_dial.is_some()) {
                     u.key(&c.to_string());
@@ -460,14 +575,77 @@ impl Ui {
         self.render();
     }
 
-    /// Opens the dialer, with the recent calls until something is typed.
+    /// A key on the dialer's keypad (None: erase one), and whose the number is, from the contacts.
+    fn type_number(self: &Rc<Ui>, d: Option<&str>) {
+        let (n, asked) = {
+            let mut st = self.st.borrow_mut();
+            match d {
+                Some(d) => st.number.push_str(d),
+                None => {
+                    st.number.pop();
+                }
+            }
+            st.named += 1;
+            (st.number.clone(), st.named)
+        };
+        self.number.set_label(&n);
+        self.number_name.set_label("");
+        if n.len() < 3 || self.st.borrow().demo {
+            return;
+        }
+        let Some(bus) = self.bus.borrow().clone() else { return };
+        let weak = Rc::downgrade(self);
+        glib::spawn_future_local(async move {
+            let found = bus
+                .call_future(Some(BUS), PATH, IFACE, "FindContacts", Some(&(String::new(), n.clone(), 5u32).to_variant()), Some(glib::VariantTy::new("(s)").unwrap()), gio::DBusCallFlags::NONE, 5_000)
+                .await
+                .ok()
+                .and_then(|v| v.get::<(String,)>())
+                .and_then(|(s,)| serde_json::from_str::<Vec<serde_json::Value>>(&s).ok())
+                .unwrap_or_default();
+            let Some(me) = weak.upgrade() else { return };
+            if me.st.borrow().named != asked {
+                return;
+            }
+            // Only a contact whose number is the one typed (not one that merely contains it).
+            let name = found
+                .iter()
+                .find(|c| model::same_number(c["number"].as_str().unwrap_or_default(), &n))
+                .and_then(|c| c["name"].as_str())
+                .map(String::from);
+            me.number_name.set_label(&name.unwrap_or_default());
+        });
+    }
+
+    /// Calls the number on the dialer's keypad.
+    fn call_number(&self) {
+        let n = model::dialable(&self.st.borrow().number);
+        if n.is_empty() {
+            return;
+        }
+        {
+            let mut st = self.st.borrow_mut();
+            st.number.clear();
+            st.dialer = false;
+            st.to_dial = Some(n);
+        }
+        self.number.set_label("");
+        self.number_name.set_label("");
+        self.dial();
+    }
+
+    /// Opens the dialer on its keypad; the contacts and the recent calls are the other page.
     fn open_dialer(self: &Rc<Ui>) {
         self.st.borrow_mut().dialer = true;
+        self.st.borrow_mut().number.clear();
+        self.number.set_label("");
+        self.number_name.set_label("");
+        self.pages.set_visible_child_name("keypad");
         self.search.set_text("");
         self.render();
         self.find();
         self.window.present();
-        self.search.grab_focus();
+        GtkWindowExt::set_focus(&self.window, None::<&gtk::Widget>);
     }
 
     /// Asks otsvetd for what the search finds (or the recent calls) and lists it.
@@ -880,10 +1058,20 @@ fn main() -> glib::ExitCode {
                     demo(&u, false);
                     shown = true;
                 }
+                "--demo-keypad" => {
+                    u.st.borrow_mut().demo = true;
+                    u.open_dialer();
+                    for d in ["+", "1", "5", "5", "5", "0", "1", "0", "0"] {
+                        u.type_number(Some(d));
+                    }
+                    u.number_name.set_label("Alice Example");
+                    shown = true;
+                }
                 "--demo-dialer" => {
                     u.st.borrow_mut().demo = true;
                     u.st.borrow_mut().dialer = true;
                     u.render();
+                    u.pages.set_visible_child_name("contacts");
                     let recent = vec![
                         serde_json::json!({"number": "+15550100", "name": "Alice Example", "dir": "in", "end": "answered", "at": glib::DateTime::now_local().map(|d| d.to_unix()).unwrap_or(0) - 3600}),
                         serde_json::json!({"number": "+15550177", "dir": "in", "end": "missed", "at": 1797500000}),
