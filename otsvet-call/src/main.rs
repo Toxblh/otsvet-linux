@@ -527,9 +527,6 @@ impl Ui {
         if self.st.borrow().demo {
             return;
         }
-        if self.st.borrow().demo {
-            return;
-        }
         let Some(bus) = self.bus.borrow().clone() else {
             self.error("otsvetd is not running");
             return;
@@ -707,6 +704,12 @@ impl Ui {
             st.asked += 1;
             st.asked
         };
+        // A demo (screenshots) never asks otsvetd: the person's own contacts would be in the picture.
+        if self.st.borrow().demo {
+            let (found, recent) = if q.trim().is_empty() { (Vec::new(), demo_recent()) } else { (demo_book(&q), Vec::new()) };
+            self.list_rows(&q, &found, &recent);
+            return;
+        }
         let Some(bus) = self.bus.borrow().clone() else {
             self.list_rows(&q, &[], &[]);
             return;
@@ -1032,6 +1035,39 @@ async fn ask(bus: &gio::DBusConnection, then: &impl Fn(&str)) {
 }
 
 /// `--demo`: a call that talks, with voices made up, to look at the window without a phone.
+/// The demo's recent calls: made up, as every number and name a demo shows (555-01xx are fictional).
+fn demo_recent() -> Vec<serde_json::Value> {
+    vec![
+        serde_json::json!({"number": "+15550100", "name": "Alice Example", "dir": "in", "end": "answered", "at": glib::DateTime::now_local().map(|d| d.to_unix()).unwrap_or(0) - 3600}),
+        serde_json::json!({"number": "+15550177", "dir": "in", "end": "missed", "at": 1797500000}),
+        serde_json::json!({"number": "+15550111", "name": "Bob Builder", "dir": "out", "end": "answered", "at": 1797400000}),
+    ]
+}
+
+/// The demo's address book, searched as otsvetd searches (a name's words or the number's digits).
+fn demo_book(q: &str) -> Vec<serde_json::Value> {
+    const BOOK: [(&str, &str, &str); 8] = [
+        ("Alice Example", "+15550100", "mobile"),
+        ("Bob Builder", "+15550111", "mobile"),
+        ("Carol Rivers", "+15550123", "mobile"),
+        ("Dmitry Orlov", "+15550142", "work"),
+        ("Rosa Martin", "+15550156", "mobile"),
+        ("Robin Park", "+15550168", "home"),
+        ("Grace Morrow", "+15550182", "mobile"),
+        ("Corner Bakery", "+15550199", "work"),
+    ];
+    let q = q.trim().to_lowercase();
+    let digits: String = q.chars().filter(|c| c.is_ascii_digit()).collect();
+    BOOK.iter()
+        .filter(|(name, number, _)| {
+            name.to_lowercase().split(' ').any(|w| w.starts_with(&q))
+                || name.to_lowercase().starts_with(&q)
+                || (!digits.is_empty() && number.contains(&digits))
+        })
+        .map(|(name, number, kind)| serde_json::json!({"name": name, "number": number, "kind": kind}))
+        .collect()
+}
+
 fn demo(ui: &Rc<Ui>, state: &str) {
     {
         let mut st = ui.st.borrow_mut();
@@ -1149,12 +1185,18 @@ fn main() -> glib::ExitCode {
                     u.st.borrow_mut().dialer = true;
                     u.render();
                     u.pages.set_visible_child_name("contacts");
-                    let recent = vec![
-                        serde_json::json!({"number": "+15550100", "name": "Alice Example", "dir": "in", "end": "answered", "at": glib::DateTime::now_local().map(|d| d.to_unix()).unwrap_or(0) - 3600}),
-                        serde_json::json!({"number": "+15550177", "dir": "in", "end": "missed", "at": 1797500000}),
-                        serde_json::json!({"number": "+15550111", "name": "Bob Builder", "dir": "out", "end": "answered", "at": 1797400000}),
-                    ];
-                    u.list_rows("", &[], &recent);
+                    u.list_rows("", &[], &demo_recent());
+                    shown = true;
+                }
+                "--demo-search" => {
+                    // The contacts' page with a search typed: the demo book, never the person's.
+                    let q = it.next().cloned().unwrap_or_else(|| "r".into());
+                    u.st.borrow_mut().demo = true;
+                    u.st.borrow_mut().dialer = true;
+                    u.render();
+                    u.pages.set_visible_child_name("contacts");
+                    u.search.set_text(&q);
+                    u.find();
                     shown = true;
                 }
                 "--demo-muted" => {
