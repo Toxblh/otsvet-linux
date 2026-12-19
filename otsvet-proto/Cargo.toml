@@ -11,10 +11,15 @@ serde = { version = "1", features = ["derive"] }
 jsonschema = { version = "0.65", default-features = false, optional = true }
 # Pairing's commitments and the sealed voice (`crypt`).
 ring = { version = "0.17", optional = true }
+# Automatic error reports (`crash`): HTTPS to GlitchTip with the Mozilla roots, stderr's tee.
+rustls = { version = "0.23", default-features = false, features = ["ring", "tls12", "std"], optional = true }
+webpki-roots = { version = "1", optional = true }
+libc = { version = "0.2", optional = true }
 
 [features]
 schema = ["dep:jsonschema"]
 crypt = ["dep:ring"]
+crash = ["dep:rustls", "dep:webpki-roots", "dep:libc", "dep:ring"]
 
 [dev-dependencies]
-otsvet-proto = { path = ".", features = ["schema", "crypt"] }
+otsvet-proto = { path = ".", features = ["schema", "crypt", "crash"] }

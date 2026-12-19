@@ -220,6 +220,11 @@ impl Agent {
             return Ok(());
         }
         *self.0.mismatch.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        otsvet_proto::crash::error(
+            "bt-pair",
+            if told.is_some() { "a Bluetooth pairing was refused: the passkey is not the phone's" }
+            else { "a Bluetooth pairing was refused: the phone sent no passkey" },
+        );
         eprintln!(
             "[otsvetd] calls: a Bluetooth pairing was refused: {}",
             if told.is_some() {

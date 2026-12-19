@@ -1058,6 +1058,10 @@ fn demo(ui: &Rc<Ui>, state: &str) {
 }
 
 fn main() -> glib::ExitCode {
+    // Error reports: a panic of the call window (otsvet-proto's crash.rs), with its log; off with otsvetctl.
+    otsvet_proto::crash::tee_stderr();
+    otsvet_proto::crash::install("otsvet-call", env!("CARGO_PKG_VERSION"));
+    std::thread::spawn(otsvet_proto::crash::desktop_context);
     let app = adw::Application::builder()
         .application_id(APP_ID)
         .flags(gio::ApplicationFlags::HANDLES_COMMAND_LINE)

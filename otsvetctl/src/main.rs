@@ -21,6 +21,7 @@ const USAGE: &str = "otsvetctl — Otsvet from the terminal
   test-voice                check that a call's voice would be heard here
   contacts [QUERY]          search the copy of the phone's contacts
   recent                    the phone's recent calls
+  reports [on|off|test]     anonymous error reports to the developers (on unless turned off)
 
 PHONE is an id or a name; with one phone it may be left out.";
 
@@ -190,7 +191,45 @@ async fn main_(args: Vec<String>) -> Result<(), String> {
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
-    if let Err(e) = main_(std::env::args().collect()).await {
+    use otsvet_proto::crash;
+    crash::install("otsvetctl", env!("CARGO_PKG_VERSION"));
+    let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some("reports") {
+        let say = |on: bool| {
+            println!(
+                "error reports: {}{}",
+                if on { "on" } else { "off" },
+                if crash::available() { "" } else { " (this build has nowhere to send them)" }
+            )
+        };
+        match args.get(2).map(String::as_str) {
+            None => say(crash::enabled()),
+            Some(w @ ("on" | "off")) => match crash::set_enabled(w == "on") {
+                Ok(()) => say(w == "on"),
+                Err(e) => {
+                    eprintln!("otsvetctl: {e}");
+                    std::process::exit(1);
+                }
+            },
+            Some("test") => {
+                if !crash::available() || !crash::enabled() {
+                    eprintln!("otsvetctl: error reports are off or this build has no DSN");
+                    std::process::exit(1);
+                }
+                crash::set_context("test", "otsvetctl reports test");
+                crash::log_line("[otsvetctl] a test report, call to +7 916 123-45-67 named Test Person");
+                crash::error("test", "a test report from otsvetctl");
+                crash::wait(std::time::Duration::from_secs(15));
+                println!("sent");
+            }
+            Some(_) => {
+                eprintln!("{USAGE}");
+                std::process::exit(2);
+            }
+        }
+        return;
+    }
+    if let Err(e) = main_(args).await {
         eprintln!("otsvetctl: {e}");
         std::process::exit(1);
     }

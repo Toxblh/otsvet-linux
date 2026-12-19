@@ -463,6 +463,12 @@ impl Drop for Session {
             let _ = t.join();
         }
         eprintln!("[otsvetd] calls: the voice over Otsvet: {}", self.stats.said());
+        let said = self.stats.said();
+        otsvet_proto::crash::set_context("voice_last", &said);
+        // Blind spots worth a report: a session of a few seconds or more that carried nothing, or silence.
+        if let Some(why) = self.stats.wrong() {
+            otsvet_proto::crash::error("voice", &format!("the voice over Otsvet {why} ({said})"));
+        }
     }
 }
 
@@ -490,6 +496,25 @@ impl Stats {
         self.energy.fetch_add(e >> 15, Ordering::Relaxed);
         self.samples.fetch_add((frame.len() / 2) as u64, Ordering::Relaxed);
         self.peak.fetch_max(peak, Ordering::Relaxed);
+    }
+
+    /// What was wrong with a session long enough to tell (5 s of frames sent): None when it carried sound.
+    pub fn wrong(&self) -> Option<&'static str> {
+        let sent = self.sent.load(Ordering::Relaxed);
+        if sent < 250 {
+            return None;
+        }
+        if self.datagrams.load(Ordering::Relaxed) == 0 {
+            return Some("got nothing from the phone");
+        }
+        let n = self.samples.load(Ordering::Relaxed);
+        if n > 0 {
+            let rms = ((self.energy.load(Ordering::Relaxed) as f64 * 32768.0) / n as f64).sqrt() / 32768.0;
+            if rms < 0.003 {
+                return Some("brought only silence from the phone (below -50 dBFS)");
+            }
+        }
+        None
     }
 
     pub fn said(&self) -> String {

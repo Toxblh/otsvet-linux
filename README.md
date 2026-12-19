@@ -115,6 +115,11 @@ whose modem allows it. It is off by default: the `VoiceOverNet` property of `dev
   a call is logged by its id and state, a number by its count of digits.
 - The copy of your contacts and recent calls is yours: `~/.local/share/otsvet/contacts/<phone>.json`, mode 0600,
   deleted when the phone is forgotten or its setting leaves calls.
+- Anonymous error reports: the release builds send what went wrong (a crash, a voice that did not start, a pairing
+  that failed) to the developers' GlitchTip: the program and its version, the OS, desktop, PipeWire and GStreamer
+  versions, the call states, the stack and the last 200 log lines. Before anything leaves, numbers, names, ids,
+  IP and Bluetooth addresses, e-mail and home paths are taken out. At most one report per kind of failure an hour.
+  Turn them off with `otsvetctl reports off`; builds without `OTSVET_DSN` send nothing.
 
 ## Building
 

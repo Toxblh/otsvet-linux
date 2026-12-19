@@ -235,6 +235,13 @@ pub(crate) async fn probe_over(
 
 #[tokio::main]
 async fn main() {
+    // Error reports (crash.rs in otsvet-proto): only in a build given OTSVET_DSN, off with `otsvetctl reports off`.
+    otsvet_proto::crash::tee_stderr();
+    otsvet_proto::crash::install("otsvetd", env!("CARGO_PKG_VERSION"));
+    std::thread::spawn(|| {
+        otsvet_proto::crash::desktop_context();
+        otsvet_proto::crash::set_context("gstreamer", &gstreamer::version_string());
+    });
     let dir = match config_dir() {
         Ok(d) => d,
         Err(e) => {

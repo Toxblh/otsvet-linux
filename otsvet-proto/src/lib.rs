@@ -6,6 +6,8 @@
 pub mod addr;
 pub mod calls;
 pub mod control;
+#[cfg(feature = "crash")]
+pub mod crash;
 #[cfg(feature = "crypt")]
 pub mod crypt;
 pub mod msg;

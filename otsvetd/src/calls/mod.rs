@@ -216,6 +216,7 @@ pub async fn start(
             .is_some_and(|s| s.trim() == "otsvet");
     let hub = Hub::new(me, sender_id, host, Some(st));
     hub.0.voice_on.store(voice_on, Ordering::Relaxed);
+    otsvet_proto::crash::set_context("voice_over_net", if voice_on { "on" } else { "off" });
     *lock(&hub.0.dbus) = Some(conn.clone());
     if let Err(e) = conn.object_server().at(PATH, Api(hub.clone())).await {
         eprintln!("[otsvetd] calls: no {PATH} on D-Bus ({e})");
@@ -735,6 +736,19 @@ impl Hub {
                 eprintln!("[otsvetd] calls: {name}: {}", c.log());
             }
         }
+        {
+            let mut states: Vec<String> = now.calls.iter().map(|c| c.state.to_string()).collect();
+            states.sort();
+            otsvet_proto::crash::set_context("calls", &states.join(","));
+            otsvet_proto::crash::private(&name);
+            let (over_net, hfp) = lock(&self.0.phones)
+                .get(id)
+                .map_or((false, false), |p| (p.voice.is_some(), p.bt_device.is_some()));
+            otsvet_proto::crash::set_context(
+                "voice_path",
+                if over_net { "otsvet" } else if hfp { "hfp" } else { "phone" },
+            );
+        }
         if voice_over {
             self.voice_ended(id, "the call ended").await;
         }
@@ -1178,6 +1192,7 @@ impl Hub {
             }
             Err(f) => {
                 eprintln!("[otsvetd] calls: Bluetooth pairing failed ({})", f.reason);
+                otsvet_proto::crash::error("bt-pair", &format!("Bluetooth pairing failed: {} ({})", f.reason, f.detail));
                 let report = json!({"ok": false, "reason": f.detail, "steps": []});
                 self.say("dialog-warning", &check::title(&report), "", &[])
                     .await;
@@ -1528,10 +1543,10 @@ impl Hub {
                 "[otsvetd] calls: {name}: the copy of its contacts: {}",
                 b.counts()
             ),
-            Err(e) => eprintln!(
-                "[otsvetd] calls: {name}: its contacts could not be kept: {}",
-                e.kind()
-            ),
+            Err(e) => {
+                eprintln!("[otsvetd] calls: {name}: its contacts could not be kept: {}", e.kind());
+                otsvet_proto::crash::error("contacts", &format!("the copy of the contacts could not be kept: {}", e.kind()));
+            }
         }
     }
 
@@ -1932,6 +1947,17 @@ impl Hub {
     /// Starts the voice of call `call` over Otsvet: `call_voice` `start` with this computer's port, the phone's
     /// `ready` with its port and the two keys, then both streams (voice.rs).
     pub async fn voice_start(&self, id: &str, call: &str) -> Result<(), String> {
+        let r = self.voice_start_now(id, call).await;
+        if let Err(e) = &r {
+            // Switched off here is the person's choice, not a failure.
+            if !e.contains("switched off") {
+                otsvet_proto::crash::error("voice", &format!("the voice over Otsvet did not start: {e}"));
+            }
+        }
+        r
+    }
+
+    async fn voice_start_now(&self, id: &str, call: &str) -> Result<(), String> {
         const NOT: &str = "voice over Otsvet is not available";
         if !self.0.voice_on.load(Ordering::Relaxed) {
             return Err(format!(
@@ -2268,6 +2294,7 @@ impl Api {
     #[zbus(property)]
     fn set_voice_over_net(&self, on: bool) {
         self.0 .0.voice_on.store(on, Ordering::Relaxed);
+        otsvet_proto::crash::set_context("voice_over_net", if on { "on" } else { "off" });
         if let Some(f) = voice_file() {
             let _ = if on {
                 std::fs::write(f, "otsvet\n")

@@ -7,6 +7,8 @@ cd "$(dirname "$0")"
 if [ -x bin/otsvetd ] && [ -x bin/otsvetctl ] && [ -x bin/otsvet-call ]; then
     built=bin
 else
+    # Error reports go somewhere only in a build given a DSN: OTSVET_DSN, or the developer's ~/.otsvet-dsn.
+    if [ -z "$OTSVET_DSN" ] && [ -r ~/.otsvet-dsn ]; then OTSVET_DSN=$(cat ~/.otsvet-dsn); export OTSVET_DSN; fi
     cargo build --release -p otsvetd -p otsvetctl -p otsvet-call
     built=target/release
 fi
