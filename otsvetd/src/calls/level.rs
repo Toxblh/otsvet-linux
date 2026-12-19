@@ -466,6 +466,18 @@ pub async fn mute_sent(address: Option<&str>, on: bool) -> bool {
     pactl(&["set-source-output-mute", &i.to_string(), if on { "1" } else { "0" }]).await.is_some()
 }
 
+/// While the call's voice goes over Otsvet (Wi-Fi), the hands-free link's own streams are silenced here: the phone
+/// still sends the call to its Bluetooth headset (this computer), and both together were heard twice, a moment
+/// apart, as an echo of a room. `on` false gives them back (`sent_muted`: the person's own mute stays).
+pub async fn hfp_quiet(address: Option<&str>, on: bool, sent_muted: bool) {
+    if let Some(list) = pactl(&["list", "sink-inputs"]).await {
+        if let Some(i) = stream_index(&list, address) {
+            let _ = pactl(&["set-sink-input-mute", &i.to_string(), if on { "1" } else { "0" }]).await;
+        }
+    }
+    mute_sent(address, on || sent_muted).await;
+}
+
 /// The phone's Bluetooth sink in `pactl list short sinks`: `bluez_output.<address with _>...`; without an address
 /// the only one.
 pub fn bt_sink(list: &str, address: Option<&str>) -> Option<String> {

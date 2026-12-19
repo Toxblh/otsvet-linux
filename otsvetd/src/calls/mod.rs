@@ -2025,6 +2025,32 @@ impl Hub {
         if let Some(p) = lock(&self.0.phones).get_mut(id) {
             p.voice = Some((call.to_string(), session));
         }
+        // The hands-free link's own copy of the call silenced while this runs, again when it comes back mid-call.
+        {
+            let (hub, id) = (self.clone(), id.to_string());
+            tokio::spawn(async move {
+                loop {
+                    let (running, address, muted) = {
+                        let phones = lock(&hub.0.phones);
+                        let Some(p) = phones.get(&id) else { break };
+                        let address = p
+                            .bt_device
+                            .as_deref()
+                            .and_then(|d| d.rsplit_once("dev_"))
+                            .map(|(_, a)| a.to_string());
+                        (p.voice.is_some(), address, p.muted_here)
+                    };
+                    if cfg!(test) {
+                        break;
+                    }
+                    level::hfp_quiet(address.as_deref(), running, muted).await;
+                    if !running {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+            });
+        }
         eprintln!(
             "[otsvetd] calls: the voice runs over Otsvet (experimental; up {}, down {})",
             if up.pcm { "pcm" } else { "opus" },

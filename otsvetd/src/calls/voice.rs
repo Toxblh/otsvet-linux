@@ -332,6 +332,7 @@ pub struct Session {
     up: gst::Element,
     pub(crate) down: gst::Element,
     taker: Option<std::thread::JoinHandle<()>>,
+    stats: Arc<Stats>,
 }
 
 impl Session {
@@ -373,6 +374,12 @@ impl Session {
             .try_clone()
             .map_err(|e| format!("voice over Otsvet: {e}"))?;
         let giver = Mutex::new((giver, cut.take()));
+        let stats = Arc::new(Stats::default());
+        let (sent_n, got) = (stats.clone(), stats.clone());
+        let pcm_down = pipes.down.contains("audio/x-raw");
+        // OTSVET_VOICE_DUMP=<dir>: the down stream's plain frames into <dir>/down.s16 (a test's ears).
+        let mut dump = std::env::var_os("OTSVET_VOICE_DUMP")
+            .and_then(|d| std::fs::File::create(std::path::Path::new(&d).join("down.s16")).ok());
         out.set_callbacks(
             gst_app::AppSinkCallbacks::builder()
                 .new_sample(move |sink| {
@@ -390,12 +397,14 @@ impl Session {
                         None => {
                             let pts_us = buf.pts().map_or(0, |t| t.useconds()) as u32;
                             let _ = send.send_to(&giver.packet(pts_us, &map), phone);
+                            sent_n.sent.fetch_add(1, Ordering::Relaxed);
                         }
                         Some((chunker, n)) => {
                             for frame in chunker.push(&map) {
                                 let pts_us = n.wrapping_mul(up_format.frame_ms * 1000);
                                 *n = n.wrapping_add(1);
                                 let _ = send.send_to(&giver.packet(pts_us, &frame), phone);
+                                sent_n.sent.fetch_add(1, Ordering::Relaxed);
                             }
                         }
                     }
@@ -413,7 +422,16 @@ impl Session {
                     let Ok((n, from)) = sock.recv_from(&mut buf) else {
                         continue;
                     };
+                    got.datagrams.fetch_add(1, Ordering::Relaxed);
                     for frame in taker.take(from.ip(), &buf[..n]) {
+                        got.frames.fetch_add(1, Ordering::Relaxed);
+                        if pcm_down {
+                            got.level(&frame);
+                            if let Some(f) = dump.as_mut() {
+                                use std::io::Write;
+                                let _ = f.write_all(&frame);
+                            }
+                        }
                         if src.push_buffer(gst::Buffer::from_slice(frame)).is_err() {
                             return;
                         }
@@ -426,6 +444,7 @@ impl Session {
             up,
             down,
             taker: Some(taker),
+            stats,
         };
         for p in [&session.down, &session.up] {
             p.set_state(gst::State::Playing)
@@ -443,6 +462,55 @@ impl Drop for Session {
         if let Some(t) = self.taker.take() {
             let _ = t.join();
         }
+        eprintln!("[otsvetd] calls: the voice over Otsvet: {}", self.stats.said());
+    }
+}
+
+/// What went each way, for the log at the end: counts and the down stream's level, never the sound.
+#[derive(Default)]
+pub struct Stats {
+    sent: std::sync::atomic::AtomicU64,
+    datagrams: std::sync::atomic::AtomicU64,
+    frames: std::sync::atomic::AtomicU64,
+    /// Sum of squares (in 1/2^30 of full scale) and the samples counted, of plain down frames.
+    energy: std::sync::atomic::AtomicU64,
+    samples: std::sync::atomic::AtomicU64,
+    peak: std::sync::atomic::AtomicU64,
+}
+
+impl Stats {
+    fn level(&self, frame: &[u8]) {
+        let mut e = 0u64;
+        let mut peak = 0u64;
+        for s in frame.chunks_exact(2) {
+            let v = i16::from_le_bytes([s[0], s[1]]).unsigned_abs() as u64;
+            e += v * v;
+            peak = peak.max(v);
+        }
+        self.energy.fetch_add(e >> 15, Ordering::Relaxed);
+        self.samples.fetch_add((frame.len() / 2) as u64, Ordering::Relaxed);
+        self.peak.fetch_max(peak, Ordering::Relaxed);
+    }
+
+    pub fn said(&self) -> String {
+        let n = self.samples.load(Ordering::Relaxed);
+        let db = |x: f64| if x > 0.0 { 20.0 * x.log10() } else { -99.0 };
+        let level = if n == 0 {
+            String::new()
+        } else {
+            let rms = ((self.energy.load(Ordering::Relaxed) as f64 * 32768.0) / n as f64).sqrt() / 32768.0;
+            format!(
+                ", down level {:.0} dBFS, peak {:.0} dBFS",
+                db(rms),
+                db(self.peak.load(Ordering::Relaxed) as f64 / 32768.0)
+            )
+        };
+        format!(
+            "up {} frames sent, down {} datagrams, {} frames{level}",
+            self.sent.load(Ordering::Relaxed),
+            self.datagrams.load(Ordering::Relaxed),
+            self.frames.load(Ordering::Relaxed)
+        )
     }
 }
 
