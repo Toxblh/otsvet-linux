@@ -211,7 +211,7 @@ down; in `ready`, what the phone sends down: `audio/opus` or `audio/pcm`, mono (
 (the phone resamples the call's 8 or 16 kHz), frames of 10 or 20 ms. A frame goes in one datagram (section 6), so PCM is
 16000 Hz in 10 or 20 ms frames or 48000 Hz in 10 ms ones (a 48000 Hz frame of 20 ms is 1920 bytes); the Android
 phone carries only `audio/pcm` yet and answers `codec` to an Opus `start`. Both streams are played at once, as soon as they come: the jitter buffer is the phone's own, 40 ms at most. The streams end with the call,
-with `stop`, or with the control connection; `R`: `call_ended`, `stopped`, `failed`. One computer at a time
+with `stop`, or with the control connection; `R`: `call_ended`, `stopped`, `failed`, or `phone`: the person took the call on the phone (its button, or the phone held to the ear), and its sound stays there: a computer that is its hands-free lets the sound go a moment so that the phone moves it to its handset. One computer at a time
 (`busy` to another). The same pair of streams is what an intercom between two Otsvet devices will use; echo
 cancelling is each end's own business, on its microphone before it sends (otsvetd: PipeWire's
 `libpipewire-module-echo-cancel` between the microphone and the up stream, with the down stream as its reference).

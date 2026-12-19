@@ -478,6 +478,47 @@ pub async fn hfp_quiet(address: Option<&str>, on: bool, sent_muted: bool) {
     mute_sent(address, on || sent_muted).await;
 }
 
+/// The phone took its call back while it was on this computer (`call_voice` stopped, reason `phone`): this computer's
+/// hands-free link lets the call's sound go for a moment (the phone's card off, then its profile again), so that the
+/// phone moves the call to its own handset; it keeps it there, the link stays up for the next call. Without that the
+/// phone would give the sound back to this computer over Bluetooth. Measured on a Pixel 10: the call moves to the
+/// earpiece within half a second of the profile going off, and stays there when it comes back.
+pub async fn hfp_release(address: Option<&str>) {
+    let Some(cards) = pactl(&["list", "cards"]).await else { return };
+    let Some((card, profile)) = bt_card(&cards, address) else { return };
+    if profile == "off" {
+        return;
+    }
+    eprintln!("[otsvetd] calls: the hands-free link lets the call go to the phone ({card})");
+    let _ = pactl(&["set-card-profile", &card, "off"]).await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let _ = pactl(&["set-card-profile", &card, &profile]).await;
+}
+
+/// The phone's Bluetooth card in `pactl list cards` (`bluez_card.<address with _>`; without an address the only
+/// one) and its active profile.
+pub fn bt_card(list: &str, address: Option<&str>) -> Option<(String, String)> {
+    let mut cards = Vec::new();
+    let mut name: Option<String> = None;
+    for l in list.lines() {
+        let t = l.trim();
+        if let Some(n) = t.strip_prefix("Name: ") {
+            name = n.starts_with("bluez_card.").then(|| n.to_string());
+        } else if let (Some(n), Some(p)) = (&name, t.strip_prefix("Active Profile: ")) {
+            cards.push((n.clone(), p.to_string()));
+            name = None;
+        }
+    }
+    match address {
+        Some(a) => {
+            let a = a.replace(':', "_").to_uppercase();
+            cards.into_iter().find(|(n, _)| n.to_uppercase().ends_with(&a))
+        }
+        None if cards.len() == 1 => cards.pop(),
+        None => None,
+    }
+}
+
 /// The phone's Bluetooth sink in `pactl list short sinks`: `bluez_output.<address with _>...`; without an address
 /// the only one.
 pub fn bt_sink(list: &str, address: Option<&str>) -> Option<String> {
@@ -850,5 +891,21 @@ Sink Input #140
         assert_eq!(stream_index(list, None), Some(131));
         assert_eq!(stream_index(list, Some("11:22:33:44:55:66")), None);
         assert_eq!(stream_index("", None), None);
+    }
+}
+
+#[cfg(test)]
+mod card_tests {
+    use super::bt_card;
+
+    const CARDS: &str = "Card #42\n\tName: alsa_card.pci-0000_00_1f.3\n\tActive Profile: HiFi\nCard #77\n\tName: bluez_card.64_9D_38_BE_B7_AE\n\tDriver: module-bluez5-device.c\n\tProfiles:\n\t\toff: Off\n\tActive Profile: audio-gateway\n";
+
+    #[test]
+    fn the_phones_card_and_profile() {
+        let want = Some(("bluez_card.64_9D_38_BE_B7_AE".to_string(), "audio-gateway".to_string()));
+        assert_eq!(bt_card(CARDS, Some("64_9D_38_BE_B7_AE")), want);
+        assert_eq!(bt_card(CARDS, Some("64:9d:38:be:b7:ae")), want);
+        assert_eq!(bt_card(CARDS, None), want);
+        assert_eq!(bt_card(CARDS, Some("00_11_22_33_44_55")), None);
     }
 }

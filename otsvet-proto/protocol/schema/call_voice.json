@@ -76,11 +76,12 @@
       "pattern": "^[A-Za-z0-9+/]{22}==$"
     },
     "reason": {
-      "description": "stopped: why.",
+      "description": "stopped: why. phone: the person took the call back on the phone, and its sound stays there.",
       "enum": [
         "call_ended",
         "stopped",
-        "failed"
+        "failed",
+        "phone"
       ]
     }
   },

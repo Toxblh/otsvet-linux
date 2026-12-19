@@ -101,6 +101,14 @@ struct Ask {
     reply: oneshot::Sender<Result<Value, String>>,
 }
 
+/// The phone's Bluetooth address, from its BlueZ device path (`.../dev_AA_BB_...`).
+fn bt_address(p: &Phone) -> Option<String> {
+    p.bt_device
+        .as_deref()
+        .and_then(|d| d.rsplit_once("dev_"))
+        .map(|(_, a)| a.to_string())
+}
+
 struct Phone {
     name: String,
     caps: WelcomeCalls,
@@ -634,6 +642,15 @@ impl Hub {
                                 if let Some((a, _)) = pending.take() {
                                     let _ = a.reply.send(Ok(v));
                                 }
+                            }
+                            (Some("stopped"), _) if v["reason"] == "phone" => {
+                                // The person took the call on the phone: its sound stays there.
+                                self.voice_ended(id, "taken to the phone").await;
+                                let address = lock(&self.0.phones).get(id).and_then(bt_address);
+                                if !cfg!(test) {
+                                    level::hfp_release(address.as_deref()).await;
+                                }
+                                self.changed().await;
                             }
                             (Some("stopped"), _) => self.voice_ended(id, "the phone stopped it").await,
                             _ => {}
@@ -2059,12 +2076,7 @@ impl Hub {
                     let (running, address, muted) = {
                         let phones = lock(&hub.0.phones);
                         let Some(p) = phones.get(&id) else { break };
-                        let address = p
-                            .bt_device
-                            .as_deref()
-                            .and_then(|d| d.rsplit_once("dev_"))
-                            .map(|(_, a)| a.to_string());
-                        (p.voice.is_some(), address, p.muted_here)
+                        (p.voice.is_some(), bt_address(p), p.muted_here)
                     };
                     if cfg!(test) {
                         break;
