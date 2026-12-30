@@ -155,7 +155,8 @@ async fn connected(hub: &Hub) {
 }
 
 /// What `Calls` adds to a call of the protocol.
-const OURS: [&str; 6] = ["phone", "phone_name", "muted", "voice", "voice_detail", "since"];
+const OURS: [&str; 8] =
+    ["phone", "phone_name", "muted", "voice", "voice_detail", "can_take", "can_return", "since"];
 
 /// The cross-check's first half: every example of `calls` the phone may send is told on D-Bus as it is, and shown
 /// (or not) as the notification 4r asks for.
@@ -438,6 +439,257 @@ async fn with_a_hands_free_link_the_call_is_answered_and_dialled_there() {
     assert_eq!(phones[0]["hfp_service"], "pipewire");
 }
 
+/// A hub in `voice` with its phone on a hands-free link that can turn the sound away, a call ringing on both.
+async fn ringing_on_a_link() -> (Hub, FakePhone, Connection, telephony::tests::Asked) {
+    let (hub, phone) = phone_and_hub(welcome()).await;
+    connected(&hub).await;
+    let (client, server) = p2p().await;
+    let asked =
+        telephony::tests::fake_pipewire(&server, Some("Pixel 8"), "incoming", "+15550100").await;
+    server
+        .object_server()
+        .at(
+            "/org/pipewire/Telephony/ag1",
+            telephony::tests::PwSound(asked.clone(), false, "idle"),
+        )
+        .await
+        .unwrap();
+    *lock(&hub.0.telephony) = Some(Telephony::on(client, telephony::Kind::PipeWire));
+    phone
+        .push
+        .send(example("calls/ringing.json"))
+        .await
+        .unwrap();
+    asked_when(&asked, &["RejectSCO true"]).await;
+    (hub, phone, server, asked)
+}
+
+/// The link's call is in `state` from now on.
+async fn link_call(server: &Connection, asked: &telephony::tests::Asked, state: &'static str) {
+    use telephony::tests::PwCall;
+    let os = server.object_server();
+    let path = "/org/pipewire/Telephony/ag1/call1";
+    os.remove::<PwCall, _>(path).await.unwrap();
+    os.at(path, PwCall(asked.clone(), state, "+15550100"))
+        .await
+        .unwrap();
+}
+
+/// Waits (5 s at most) until the service was asked exactly `want`.
+async fn asked_when(asked: &telephony::tests::Asked, want: &[&str]) {
+    for _ in 0..500 {
+        if *asked.lock().unwrap() == want {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("asked {:?}, not {want:?}", asked.lock().unwrap());
+}
+
+/// As with a car: a call answered on the phone keeps its sound there though this computer is its hands-free.
+#[tokio::test]
+async fn a_call_answered_on_the_phone_keeps_its_sound_there() {
+    let (hub, phone, server, asked) = ringing_on_a_link().await;
+    // Still one to be answered here.
+    let told = calls_when(&hub, |r| r.len() == 1).await;
+    assert_eq!(told[0]["voice"], "hfp");
+    link_call(&server, &asked, "active").await;
+    phone.push.send(example("calls/active.json")).await.unwrap();
+    let told = calls_when(&hub, |r| r.len() == 1 && r[0]["state"] == "active").await;
+    assert_eq!(told[0]["voice"], "phone");
+    assert_eq!(told[0]["voice_detail"], plan::ON_PHONE);
+    tokio::time::sleep(SOUND_COMES * 4).await;
+    asked_when(&asked, &["RejectSCO true"]).await;
+}
+
+/// A call that goes on the phone is brought here when asked, and stays here until it ends.
+#[tokio::test]
+async fn the_sound_of_a_call_on_the_phone_is_brought_here() {
+    let (hub, phone, server, asked) = ringing_on_a_link().await;
+    let told = calls_when(&hub, |r| r.len() == 1).await;
+    assert_eq!(told[0]["can_take"], false);
+    assert!(hub.take_sound("", "").await.is_err());
+    link_call(&server, &asked, "active").await;
+    phone.push.send(example("calls/active.json")).await.unwrap();
+    let told = calls_when(&hub, |r| r.len() == 1 && r[0]["state"] == "active").await;
+    assert_eq!(told[0]["can_take"], true);
+    hub.take_sound("", "").await.unwrap();
+    let mut want = vec!["RejectSCO true", "RejectSCO false", "Activate"];
+    asked_when(&asked, &want).await;
+    let told = rows(&hub).await;
+    assert_eq!((&told[0]["voice"], &told[0]["can_take"]), (&json!("hfp"), &json!(false)));
+    // Here already: nothing more is asked.
+    hub.take_sound("", "").await.unwrap();
+    asked_when(&asked, &want).await;
+    phone
+        .push
+        .send(json!({"t": "calls", "calls": []}))
+        .await
+        .unwrap();
+    want.push("RejectSCO true");
+    asked_when(&asked, &want).await;
+}
+
+/// A phone that does not give the sound: said so, and the call is the phone's as before.
+#[tokio::test]
+async fn a_sound_that_does_not_come_stays_on_the_phone() {
+    use telephony::tests::PwSound;
+    let (hub, phone, server, asked) = ringing_on_a_link().await;
+    link_call(&server, &asked, "active").await;
+    let os = server.object_server();
+    let ag = "/org/pipewire/Telephony/ag1";
+    os.remove::<PwSound, _>(ag).await.unwrap();
+    os.at(ag, PwSound(asked.clone(), true, "error")).await.unwrap();
+    phone.push.send(example("calls/active.json")).await.unwrap();
+    calls_when(&hub, |r| r.len() == 1 && r[0]["state"] == "active").await;
+    let e = hub.take_sound("", "").await.unwrap_err();
+    assert!(e.contains("did not give"), "{e}");
+    asked_when(&asked, &["RejectSCO true", "RejectSCO false", "Activate", "RejectSCO true"]).await;
+    assert_eq!(rows(&hub).await[0]["can_take"], true);
+}
+
+/// Answered here, the sound is let in before the answer, asked for when the phone does not send it, and turned away
+/// again once the call is over.
+#[tokio::test]
+async fn a_call_answered_here_brings_its_sound_until_it_ends() {
+    let (hub, phone, server, asked) = ringing_on_a_link().await;
+    calls_when(&hub, |r| r.len() == 1).await;
+    hub.answer("", "").await.unwrap();
+    asked_when(&asked, &["RejectSCO true", "RejectSCO false", "Answer"]).await;
+    link_call(&server, &asked, "active").await;
+    phone.push.send(example("calls/active.json")).await.unwrap();
+    let told = calls_when(&hub, |r| r.len() == 1 && r[0]["state"] == "active").await;
+    assert_eq!(told[0]["voice"], "hfp");
+    let mut want = vec!["RejectSCO true", "RejectSCO false", "Answer", "Activate"];
+    asked_when(&asked, &want).await;
+    // It came: not asked for again.
+    tokio::time::sleep(SOUND_COMES * 4).await;
+    asked_when(&asked, &want).await;
+    phone
+        .push
+        .send(json!({"t": "calls", "calls": []}))
+        .await
+        .unwrap();
+    want.push("RejectSCO true");
+    asked_when(&asked, &want).await;
+}
+
+/// Dialled here, the sound is let in before the call is known, and stays so until the phone told of it and it ended.
+#[tokio::test]
+async fn a_call_dialled_here_brings_its_sound() {
+    let (hub, phone, _server, asked) = ringing_on_a_link().await;
+    let none = json!({"t": "calls", "calls": []});
+    phone.push.send(none.clone()).await.unwrap();
+    calls_when(&hub, |r| r.is_empty()).await;
+    hub.dial("", "+15550123").await.unwrap();
+    let mut want = vec!["RejectSCO true", "RejectSCO false", "Dial +15550123"];
+    asked_when(&asked, &want).await;
+    // The phone has not told of it yet.
+    phone.push.send(none.clone()).await.unwrap();
+    phone.push.send(example("calls/active.json")).await.unwrap();
+    calls_when(&hub, |r| r.len() == 1).await;
+    asked_when(&asked, &want).await;
+    phone.push.send(none).await.unwrap();
+    want.push("RejectSCO true");
+    asked_when(&asked, &want).await;
+}
+
+/// `ringing_on_a_link`, with BlueZ there: what it was asked of the link, `+` made and `-` let go.
+async fn ringing_with_bluez() -> (Hub, FakePhone, (Connection, Connection), telephony::tests::Asked, btpair::tests::Fake) {
+    let (hub, phone, server, asked) = ringing_on_a_link().await;
+    let (system, bluez) = p2p().await;
+    let bt = btpair::tests::fake(&bluez, true, true).await;
+    *lock(&hub.0.system) = Some(system);
+    (hub, phone, (server, bluez), asked, bt)
+}
+
+fn let_go(bt: &btpair::tests::Fake) -> usize {
+    let gone = format!("DisconnectProfile {}", bluez::HFP_AG);
+    bt.lock().unwrap().asked.iter().filter(|a| **a == gone).count()
+}
+
+/// The link is there only for a call taken here: let go while the phone just rings or talks, kept from the answer
+/// until the call ends.
+#[tokio::test]
+async fn the_link_is_let_go_unless_a_call_is_taken_here() {
+    let (hub, phone, servers, asked, bt) = ringing_with_bluez().await;
+    hub.settle().await;
+    assert_eq!(let_go(&bt), 1);
+    hub.answer("", "").await.unwrap();
+    link_call(&servers.0, &asked, "active").await;
+    phone.push.send(example("calls/active.json")).await.unwrap();
+    calls_when(&hub, |r| r.len() == 1 && r[0]["state"] == "active").await;
+    hub.settle().await;
+    assert_eq!(let_go(&bt), 1, "a call taken here keeps the link");
+    phone.push.send(json!({"t": "calls", "calls": []})).await.unwrap();
+    calls_when(&hub, |r| r.is_empty()).await;
+    hub.settle().await;
+    assert!(let_go(&bt) > 1);
+}
+
+/// A call taken here goes back to the phone when asked, and can be brought here again.
+#[tokio::test]
+async fn the_sound_goes_back_to_the_phone() {
+    let (hub, phone, servers, asked, bt) = ringing_with_bluez().await;
+    assert!(hub.return_sound("", "").await.is_err(), "it only rings");
+    link_call(&servers.0, &asked, "active").await;
+    phone.push.send(example("calls/active.json")).await.unwrap();
+    calls_when(&hub, |r| r.len() == 1 && r[0]["state"] == "active").await;
+    hub.take_sound("", "").await.unwrap();
+    let told = rows(&hub).await;
+    assert_eq!((&told[0]["can_take"], &told[0]["can_return"]), (&json!(false), &json!(true)));
+    let before = let_go(&bt);
+    hub.return_sound("", "").await.unwrap();
+    assert_eq!(let_go(&bt), before + 1);
+    assert_eq!(asked.lock().unwrap().last().unwrap(), "RejectSCO true");
+}
+
+/// A paired phone whose link is down: a ringing call would come here, one on the phone can be brought, and pairing is
+/// not offered.
+#[tokio::test]
+async fn a_paired_phone_without_a_link_is_ready_for_calls() {
+    let (hub, phone) = phone_and_hub(welcome()).await;
+    connected(&hub).await;
+    let (client, server) = p2p().await;
+    server.object_server().at("/org/pipewire/Telephony", fdo::ObjectManager).await.unwrap();
+    *lock(&hub.0.telephony) = Some(Telephony::on(client, telephony::Kind::PipeWire));
+    let (system, bluez) = p2p().await;
+    let bt = btpair::tests::fake(&bluez, true, true).await;
+    *lock(&hub.0.system) = Some(system);
+    let id = lock(&hub.0.phones).keys().next().unwrap().clone();
+    hub.offer_pair(&id, true).await;
+    assert!(lock(&hub.0.offers).is_empty());
+    assert_eq!(phones(&hub).await[0]["hfp"], true);
+    phone.push.send(example("calls/ringing.json")).await.unwrap();
+    let told = calls_when(&hub, |r| r.len() == 1).await;
+    assert_eq!((&told[0]["voice"], &told[0]["can_take"]), (&json!("hfp"), &json!(false)));
+    phone.push.send(example("calls/active.json")).await.unwrap();
+    let told = calls_when(&hub, |r| r.len() == 1 && r[0]["state"] == "active").await;
+    assert_eq!((&told[0]["voice"], &told[0]["can_take"]), (&json!("phone"), &json!(true)));
+    assert_eq!(told[0]["voice_detail"], plan::ON_PHONE);
+    // Nothing was asked of BlueZ for any of it.
+    assert!(bt.lock().unwrap().asked.is_empty());
+}
+
+/// A phone that is not on this network is still not taken from: its link is let go by what is remembered of it, and
+/// another phone's is left alone.
+#[tokio::test]
+async fn a_phone_away_from_the_network_is_let_go_too() {
+    assert_eq!(known_read("a\tPixel 8\nbad\n\tx\n"), BTreeMap::from([("a".into(), "Pixel 8".into())]));
+    for (name, times) in [("Pixel 8", 1), ("Someone", 0)] {
+        let hub = Hub::new(None, "me", "host", None);
+        let (client, server) = p2p().await;
+        telephony::tests::fake_pipewire(&server, Some(name), "active", "+15550100").await;
+        *lock(&hub.0.telephony) = Some(Telephony::on(client, telephony::Kind::PipeWire));
+        let (system, bluez) = p2p().await;
+        let bt = btpair::tests::fake(&bluez, true, true).await;
+        *lock(&hub.0.system) = Some(system);
+        lock(&hub.0.known).insert("p".into(), "Pixel 8".into());
+        hub.settle().await;
+        assert_eq!(let_go(&bt), times, "{name}");
+    }
+}
+
 /// A telephony service without the phone's gateway: BlueZ is asked once to connect the paired phone's hands-free
 /// profile; when no gateway comes of it the command goes over Otsvet and Calls says the voice stays on the phone.
 #[tokio::test]
@@ -470,8 +722,7 @@ async fn without_the_gateway_bluez_is_asked_once_then_it_is_control_only() {
     assert_eq!(told[0]["voice"], "phone");
     assert_eq!(
         told[0]["voice_detail"],
-        "control only: the Bluetooth hands-free link was connected, but no telephony gateway came of it; to hear \
-         it here, pair over Bluetooth: otsvetctl call pair"
+        "control only: the Bluetooth hands-free link was connected, but no telephony gateway came of it"
     );
     // Not asked again for the next command.
     hub.dial("", "+15550123").await.unwrap();

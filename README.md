@@ -23,7 +23,10 @@ computer's side: the `otsvetd` service, the call window, `otsvetctl` and a GNOME
 - **Dialer, contacts and recent calls**: type a number, or search the copy of your phone's contacts; the name of a
   typed number shows as you type.
 - **The voice over Bluetooth**: the computer becomes the phone's hands-free (HFP) through PipeWire's own telephony
-  or oFono, as a car would. `otsvetctl bt-pair` (or a button on the phone) pairs Bluetooth for you, and a voice
+  or oFono, as a car would, but only for a call you take here: the link is made when you answer or dial on the
+  computer, or bring a call over with the button in the call window (`otsvetctl take`), and let go when the call
+  ends or you send it back to the phone (`otsvetctl return`). At any other time the phone's sound, its calls, music
+  and videos, is the phone's. `otsvetctl bt-pair` (or a button on the phone) pairs Bluetooth for you, and a voice
   check says what is missing when something is.
 - **Both voices, live**: a wave in the window, the other side on the left, you on the right; grey when muted.
 - **GNOME Shell extension**: a green pill with a handset and the call's time in the top bar, the call pinned first in
@@ -52,6 +55,10 @@ cd otsvet-linux
 makes Otsvet the handler of `tel:` and `callto:` links (the Flatpak portal's choice too) and installs the GNOME
 extension (seen by the shell from your next login).
 
+It also puts `51-otsvet.conf` into `~/.config/wireplumber/wireplumber.conf.d` (WirePlumber 0.5+): this computer is then
+no Bluetooth speaker, so no phone plays its music here. Headphones connected to the computer are not touched. Want the
+speaker back: delete the file and run `systemctl --user restart wireplumber`.
+
 Then, with [Otsvet](https://github.com/Toxblh/otsvet-android) open on the phone, on the same network:
 
 ```sh
@@ -73,6 +80,8 @@ pair PHONE                pair: type the code the phone shows
 forget PHONE              forget a phone
 calls                     the calls now
 answer | decline | hangup [CALL]
+take [CALL]               bring the sound of a call that goes on the phone to this computer
+return [CALL]             give the sound of a call back to the phone; the call goes on there
 dial NUMBER               dial from the phone
 tones DIGITS              send DTMF in the call
 mute on|off               the computer's microphone in the call

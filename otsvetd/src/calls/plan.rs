@@ -22,6 +22,12 @@ pub struct Gateway {
     /// The phone's Bluetooth name, when the service says it.
     pub name: Option<String>,
     pub calls: Vec<HfCall>,
+    /// The phone's Bluetooth address, when the service says it.
+    pub address: Option<String>,
+    /// Whether the link turns the phone's sound away (PipeWire's `RejectSCO`); None: the service cannot.
+    pub rejects: Option<bool>,
+    /// The sound of a call runs over the link now, or is about to.
+    pub sounding: bool,
 }
 
 /// What the hands-free service has now.
@@ -49,6 +55,8 @@ pub const NO_SERVICE: &str =
 pub const NO_LINK: &str =
     "control only: this computer is not the phone's Bluetooth hands-free now, so the voice \
                            stays on the phone";
+
+pub const ON_PHONE: &str = "the call was not taken on this computer, so its voice stays on the phone";
 
 /// Two numbers that are one: the same digits, or the same last ones (10 at most, 7 at least) where one has a
 /// country code or a trunk prefix the other has not (`+7 912…` and `8 912…`).
@@ -194,7 +202,7 @@ pub fn tones(
 }
 
 /// Where the voice of `call` is, for Calls: `hfp` when the hands-free link has the call (or would take it when
-/// answered here), `luch` when its voice runs over Otsvet, else `phone` with why.
+/// answered here), `phone` when the link has it but turns its sound away (it was not taken here), `luch` when its voice runs over Otsvet, else `phone` with why.
 pub fn voice(
     hands: &Hands,
     bt_name: Option<&str>,
@@ -205,6 +213,15 @@ pub fn voice(
         return ("otsvet", "experimental: the voice runs over Otsvet".into());
     }
     match hf_call(hands, bt_name, call) {
+        Some(c)
+            if call.state != RINGING
+                && hands
+                    .gateways
+                    .iter()
+                    .any(|g| g.rejects == Some(true) && !g.sounding && g.calls.contains(c)) =>
+        {
+            ("phone", ON_PHONE.into())
+        }
         Some(_) => (
             "hfp",
             format!(
@@ -231,6 +248,7 @@ mod tests {
                 path: "/ag1".into(),
                 name: None,
                 calls: vec![hf("/ag1/call1", "alerting", Some("+15550100"))],
+                ..Default::default()
             }],
         };
         assert_eq!(state(&hands, None, &out), DIALING);
@@ -269,6 +287,7 @@ mod tests {
             path: path.into(),
             name: name.map(String::from),
             calls,
+            ..Default::default()
         }
     }
 
@@ -400,6 +419,28 @@ mod tests {
         assert_eq!(voice(&h, None, &c, true).0, "otsvet");
         assert_eq!(voice(&Hands::default(), None, &c, false).0, "phone");
     }
+
+    /// A call the link has but whose sound it turns away is on the phone; one ringing would come here when answered.
+    #[test]
+    fn a_call_not_taken_here_has_its_voice_on_the_phone() {
+        let link = |state: &str, rejects, sounding| {
+            hands(vec![Gateway {
+                rejects,
+                sounding,
+                ..gw("/ag0", None, vec![hf("/ag0/call1", state, None)])
+            }])
+        };
+        let c = call("active", None);
+        let (way, why) = voice(&link("active", Some(true), false), None, &c, false);
+        assert_eq!((way, why.as_str()), ("phone", ON_PHONE));
+        assert_eq!(voice(&link("active", Some(false), false), None, &c, false).0, "hfp");
+        // Its sound runs here already.
+        assert_eq!(voice(&link("active", Some(true), true), None, &c, false).0, "hfp");
+        // oFono cannot turn it away.
+        assert_eq!(voice(&link("active", None, false), None, &c, false).0, "hfp");
+        let ringing = call("ringing", None);
+        assert_eq!(voice(&link("incoming", Some(true), false), None, &ringing, false).0, "hfp");
+    }
 }
 
 /// Two calls at once on the hands-free link (HFP's AT+CHLD, PipeWire's and oFono's names alike).
@@ -471,6 +512,7 @@ mod multi_tests {
                     number: None,
                 })
                 .collect(),
+            ..Default::default()
         }
     }
 

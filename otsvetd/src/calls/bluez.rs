@@ -15,7 +15,7 @@ use zbus::{
 pub const HFP_AG: &str = "0000111f-0000-1000-8000-00805f9b34fb";
 
 /// How long the phone may take to take the connection: a call is ringing meanwhile.
-const WITHIN: Duration = Duration::from_secs(8);
+const WITHIN: Duration = Duration::from_secs(5);
 
 #[derive(Debug, PartialEq)]
 pub enum Outcome {
@@ -118,6 +118,23 @@ pub async fn connect_hfp(system: &Connection, bt_name: &str) -> Outcome {
         Ok(Err(zbus::Error::MethodError(name, _, _))) => Outcome::Failed(name.as_str().to_string()),
         Ok(Err(_)) => Outcome::Failed("no answer from BlueZ".into()),
         Err(_) => Outcome::Failed("the phone did not take the connection in time".into()),
+    }
+}
+
+/// Lets the hands-free link to the device at `path` (BlueZ's object path) go: the phone has this computer no more to
+/// send a call's sound to. The pairing stays.
+pub async fn disconnect_hfp(system: &Connection, path: &str) -> Result<(), String> {
+    let asked = system.call_method(
+        Some("org.bluez"),
+        path,
+        Some("org.bluez.Device1"),
+        "DisconnectProfile",
+        &(HFP_AG,),
+    );
+    match tokio::time::timeout(WITHIN, asked).await {
+        Ok(Ok(_)) => Ok(()),
+        Ok(Err(zbus::Error::MethodError(name, _, _))) => Err(name.as_str().to_string()),
+        _ => Err("no answer from BlueZ".into()),
     }
 }
 

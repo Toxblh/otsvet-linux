@@ -61,6 +61,8 @@ struct State {
     typed: String,
     /// Keys pressed while the call was still being dialled: sent as tones once it is answered.
     pending: String,
+    /// The sound is being moved (`TakeSound`, `ReturnSound`): not asked twice.
+    taking: bool,
     /// A demo call (`--demo`): nothing goes to otsvetd.
     demo: bool,
     /// The dialer is open: search the contacts, the recent calls, a number.
@@ -84,6 +86,8 @@ struct Ui {
     typed: gtk::Label,
     mute: gtk::ToggleButton,
     keys: gtk::ToggleButton,
+    take: gtk::Button,
+    give_back: gtk::Button,
     hang_up: gtk::Button,
     decline: gtk::Button,
     answer: gtk::Button,
@@ -100,6 +104,8 @@ struct Ui {
     number_name: gtk::Label,
     st: RefCell<State>,
     bus: RefCell<Option<gio::DBusConnection>>,
+    /// Itself, for what comes back later.
+    me: std::rc::Weak<Ui>,
 }
 
 fn now_ms() -> u64 {
@@ -216,6 +222,8 @@ impl Ui {
 
         let mute = round_toggle("microphone-disabled-symbolic", w.mute);
         let keys = round_toggle("input-dialpad-symbolic", w.keypad);
+        let take = round_button("audio-speakers-symbolic", w.take, &[]);
+        let give_back = round_button("phone-symbolic", w.give_back, &[]);
         let hang_up = round_button("call-stop-symbolic", w.hang_up, &["end"]);
         let decline = round_button("call-stop-symbolic", w.decline, &["end"]);
         let answer = round_button("call-start-symbolic", w.answer, &["answer"]);
@@ -223,7 +231,7 @@ impl Ui {
         let cancel = round_button("window-close-symbolic", "Cancel", &[]);
         let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         buttons.set_homogeneous(true);
-        for b in [mute.upcast_ref::<gtk::Widget>(), keys.upcast_ref(), cancel.upcast_ref(), decline.upcast_ref(), answer.upcast_ref(), call.upcast_ref(), hang_up.upcast_ref()] {
+        for b in [mute.upcast_ref::<gtk::Widget>(), keys.upcast_ref(), take.upcast_ref(), give_back.upcast_ref(), cancel.upcast_ref(), decline.upcast_ref(), answer.upcast_ref(), call.upcast_ref(), hang_up.upcast_ref()] {
             buttons.append(b);
         }
 
@@ -306,7 +314,7 @@ impl Ui {
         controls.set_visible(false);
         window.set_content(Some(&overlay));
 
-        let ui = Rc::new(Ui {
+        let ui = Rc::new_cyclic(|me| Ui {
             window,
             avatar,
             name,
@@ -317,6 +325,8 @@ impl Ui {
             typed,
             mute,
             keys,
+            take,
+            give_back,
             hang_up,
             decline,
             answer,
@@ -337,6 +347,7 @@ impl Ui {
                 ..Default::default()
             }),
             bus: RefCell::new(None),
+            me: me.clone(),
         });
 
         for (i, (d, letters)) in KEYS.iter().enumerate() {
@@ -497,6 +508,8 @@ impl Ui {
         on(&ui.hang_up, |u| u.command("Hangup"));
         on(&ui.decline, |u| u.command("Decline"));
         on(&ui.answer, |u| u.command("Answer"));
+        on(&ui.take, |u| u.move_sound(true));
+        on(&ui.give_back, |u| u.move_sound(false));
         on(&ui.call, |u| u.dial());
         on(&ui.cancel, |u| {
             u.st.borrow_mut().to_dial = None;
@@ -523,25 +536,32 @@ impl Ui {
     }
 
     /// Calls `method` on otsvetd with `args`; an error is shown for a while.
-    fn send(self: &Ui, method: &'static str, args: glib::Variant) {
+    fn send(&self, method: &'static str, args: glib::Variant) {
+        self.send_then(method, args, |_| {});
+    }
+
+    /// `send`, and `then` once otsvetd has answered.
+    fn send_then(&self, method: &'static str, args: glib::Variant, then: impl FnOnce(&Ui) + 'static) {
         if self.st.borrow().demo {
             return;
         }
         let Some(bus) = self.bus.borrow().clone() else {
+            then(self);
             self.error("otsvetd is not running");
             return;
         };
-        let note = self.note.clone();
+        let me = self.me.clone();
         glib::spawn_future_local(async move {
             let r = bus
                 .call_future(Some(BUS), PATH, IFACE, method, Some(&args), None, gio::DBusCallFlags::NONE, 20_000)
                 .await;
+            let Some(u) = me.upgrade() else { return };
+            then(&u);
             if let Err(e) = r {
                 // The reason otsvetd gave, without D-Bus's error name before it.
                 let text = e.message().rsplit_once(": ").map(|(_, m)| m.to_string()).unwrap_or_else(|| e.message().to_string());
-                note.set_label(&text);
-                note.add_css_class("error");
-                note.set_visible(true);
+                // Kept in the state: the text is drawn anew 25 times a second.
+                u.error(&text);
             }
         });
     }
@@ -566,6 +586,26 @@ impl Ui {
             }
             self.render();
         }
+    }
+
+    /// Brings the sound of the call that goes on the phone here, or gives it back to the phone.
+    fn move_sound(&self, here: bool) {
+        let Some(s) = self.st.borrow().shown.clone() else { return };
+        if self.st.borrow().demo {
+            if let Some(s) = self.st.borrow_mut().shown.as_mut() {
+                s.voice = if here { "hfp" } else { "phone" }.into();
+                s.can_take = !here;
+                s.can_return = here;
+            }
+            self.render();
+            return;
+        }
+        self.st.borrow_mut().taking = true;
+        self.render();
+        self.send_then(if here { "TakeSound" } else { "ReturnSound" }, (s.phone, s.call).to_variant(), |u| {
+            u.st.borrow_mut().taking = false;
+            u.render();
+        });
     }
 
     fn set_mute(&self, on: bool) {
@@ -914,6 +954,10 @@ impl Ui {
             self.answer.set_visible(ringing);
             self.mute.set_visible(live);
             self.keys.set_visible(matches!(state, "active" | "dialing"));
+            self.take.set_visible(shown.is_some_and(|s| s.can_take));
+            self.take.set_sensitive(!st.taking);
+            self.give_back.set_visible(shown.is_some_and(|s| s.can_return));
+            self.give_back.set_sensitive(!st.taking);
             self.hang_up.set_visible(live);
             self.call.set_visible(dialing_out);
             self.cancel.set_visible(dialing_out);
@@ -1075,7 +1119,8 @@ fn demo(ui: &Rc<Ui>, state: &str) {
     }
     ui.calls_now(&[serde_json::json!({
         "phone": "demo", "phone_name": "Pixel 8", "id": "1", "state": state,
-        "name": "Alice Example", "number": "+1 555 0100", "since": now_ms() - 27_000, "muted": false, "voice": "hfp"
+        "name": "Alice Example", "number": "+1 555 0100", "since": now_ms() - 27_000, "muted": false, "voice": "hfp",
+        "can_return": state != "ringing"
     })]);
     let u = Rc::downgrade(ui);
     let start = Instant::now();
@@ -1203,6 +1248,17 @@ fn main() -> glib::ExitCode {
                     demo(&u, "active");
                     if let Some(s) = u.st.borrow_mut().shown.as_mut() {
                         s.muted = true;
+                    }
+                    u.render();
+                    shown = true;
+                }
+                "--demo-phone" => {
+                    // A call answered on the phone, its sound there.
+                    demo(&u, "active");
+                    if let Some(s) = u.st.borrow_mut().shown.as_mut() {
+                        s.voice = "phone".into();
+                        s.can_take = true;
+                        s.can_return = false;
                     }
                     u.render();
                     shown = true;

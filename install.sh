@@ -31,6 +31,14 @@ if command -v gnome-extensions >/dev/null; then
     gnome-extensions enable otsvet@toxblh.github.io 2>/dev/null ||
         gsettings set org.gnome.shell enabled-extensions "$(python3 -c 'import ast,sys; l=ast.literal_eval(sys.argv[1]); u="otsvet@toxblh.github.io"; print(l if u in l else l+[u])' "$(gsettings get org.gnome.shell enabled-extensions | sed "s/^@as //")")"
 fi
+# The computer is no Bluetooth speaker of the phone, and turns a call's sound away until a call is taken here. Read
+# when WirePlumber starts: started anew only when the file changed (the sound stops for a moment).
+wp=~/.config/wireplumber/wireplumber.conf.d
+if ! cmp -s data/51-otsvet.conf "$wp/51-otsvet.conf"; then
+    mkdir -p "$wp"
+    install -m 644 data/51-otsvet.conf "$wp/51-otsvet.conf"
+    systemctl --user try-restart wireplumber.service || true
+fi
 systemctl --user daemon-reload
 systemctl --user enable --now otsvetd.service otsvet-call.service
 systemctl --user restart otsvetd.service otsvet-call.service

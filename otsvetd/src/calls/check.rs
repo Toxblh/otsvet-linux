@@ -396,6 +396,7 @@ pub(crate) mod tests {
                 path: "/gw".into(),
                 name: Some("Pixel 8".into()),
                 calls: vec![],
+                ..Default::default()
             }],
         };
         assert_eq!(telephony(&with, Some("Pixel 8"), false).status, PASS);

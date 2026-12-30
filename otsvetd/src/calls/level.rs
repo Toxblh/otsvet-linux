@@ -478,23 +478,6 @@ pub async fn hfp_quiet(address: Option<&str>, on: bool, sent_muted: bool) {
     mute_sent(address, on || sent_muted).await;
 }
 
-/// The phone took its call back while it was on this computer (`call_voice` stopped, reason `phone`): this computer's
-/// hands-free link lets the call's sound go for a moment (the phone's card off, then its profile again), so that the
-/// phone moves the call to its own handset; it keeps it there, the link stays up for the next call. Without that the
-/// phone would give the sound back to this computer over Bluetooth. Measured on a Pixel 10: the call moves to the
-/// earpiece within half a second of the profile going off, and stays there when it comes back.
-pub async fn hfp_release(address: Option<&str>) {
-    let Some(cards) = pactl(&["list", "cards"]).await else { return };
-    let Some((card, profile)) = bt_card(&cards, address) else { return };
-    if profile == "off" {
-        return;
-    }
-    eprintln!("[otsvetd] calls: the hands-free link lets the call go to the phone ({card})");
-    let _ = pactl(&["set-card-profile", &card, "off"]).await;
-    tokio::time::sleep(Duration::from_millis(1500)).await;
-    let _ = pactl(&["set-card-profile", &card, &profile]).await;
-}
-
 /// The phone's Bluetooth card in `pactl list cards` (`bluez_card.<address with _>`; without an address the only
 /// one) and its active profile.
 pub fn bt_card(list: &str, address: Option<&str>) -> Option<(String, String)> {

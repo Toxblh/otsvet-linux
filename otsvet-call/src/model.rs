@@ -20,6 +20,10 @@ pub struct Shown {
     pub muted: bool,
     /// `hfp`, `otsvet`: the voice is here; `phone`: it stays on the phone.
     pub voice: String,
+    /// The voice is on the phone and can be brought here.
+    pub can_take: bool,
+    /// The voice is here and can go back to the phone.
+    pub can_return: bool,
     /// Other calls of the phone not shown (held, waiting).
     pub others: usize,
 }
@@ -55,6 +59,8 @@ pub fn pick(rows: &[Value]) -> Option<Shown> {
         since: c["since"].as_u64(),
         muted: c["muted"] == true,
         voice: s("voice").unwrap_or_default(),
+        can_take: c["can_take"] == true,
+        can_return: c["can_return"] == true,
         others: live.len() - 1,
     })
 }
@@ -77,6 +83,8 @@ pub struct Words {
     pub on_hold: &'static str,
     pub ended: &'static str,
     pub on_phone: &'static str,
+    pub take: &'static str,
+    pub give_back: &'static str,
     pub more: &'static str,
     pub mute: &'static str,
     pub keypad: &'static str,
@@ -103,6 +111,8 @@ const EN: Words = Words {
     on_hold: "On hold",
     ended: "Call ended",
     on_phone: "voice on the phone",
+    take: "Bring the sound here",
+    give_back: "Send the sound to the phone",
     more: "more on the line",
     mute: "Mute",
     keypad: "Keypad",
@@ -129,6 +139,8 @@ const RU: Words = Words {
     on_hold: "На удержании",
     ended: "Вызов завершён",
     on_phone: "звук на телефоне",
+    take: "Перевести звук сюда",
+    give_back: "Вернуть звук на телефон",
     more: "ещё на линии",
     mute: "Выключить микрофон",
     keypad: "Клавиатура",
@@ -155,6 +167,8 @@ const UK: Words = Words {
     on_hold: "На утриманні",
     ended: "Виклик завершено",
     on_phone: "звук на телефоні",
+    take: "Перевести звук сюди",
+    give_back: "Повернути звук на телефон",
     more: "ще на лінії",
     mute: "Вимкнути мікрофон",
     keypad: "Клавіатура",
@@ -387,7 +401,9 @@ mod tests {
     fn the_note_says_the_voice_is_on_the_phone_and_how_many_wait() {
         let mut r = row("1", "active");
         r["voice"] = json!("phone");
+        r["can_take"] = json!(true);
         let s = pick(&[r, row("2", "held")]).unwrap();
+        assert!(s.can_take);
         assert_eq!(note(&s), Some(format!("{} · +1 {}", words().on_phone, words().more)));
         assert_eq!(note(&pick(&[row("1", "active")]).unwrap()), None);
     }

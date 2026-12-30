@@ -13,6 +13,8 @@ const USAGE: &str = "otsvetctl — Otsvet from the terminal
   forget PHONE              forget a phone
   calls                     the calls now
   answer | decline | hangup [CALL]
+  take [CALL]               bring the sound of a call that goes on the phone to this computer
+  return [CALL]             give the sound of a call back to the phone; the call goes on there
   dial NUMBER               dial from the phone
   tones DIGITS              send DTMF in the call
   mute on|off               the computer's microphone in the call
@@ -132,12 +134,14 @@ async fn main_(args: Vec<String>) -> Result<(), String> {
             let (i, p, m) = k("Calls");
             print(call(&c, i, p, m, &()).await?);
         }
-        w @ ("answer" | "decline" | "hangup") => {
+        w @ ("answer" | "decline" | "hangup" | "take" | "return") => {
             let id = phone(String::new()).await?;
             let (i, p, _) = k("");
             let m = match w {
                 "answer" => "Answer",
                 "decline" => "Decline",
+                "take" => "TakeSound",
+                "return" => "ReturnSound",
                 _ => "Hangup",
             };
             call(&c, i, p, m, &(id, a(2))).await?;

@@ -109,6 +109,41 @@ fn bt_address(p: &Phone) -> Option<String> {
         .map(|(_, a)| a.to_string())
 }
 
+/// The person took a call on this computer (answered or dialled it here): its sound may come here, until it ends.
+#[derive(Clone, Copy)]
+struct Taken {
+    at: Instant,
+    /// The phone told of a live call since: with none left, it is over.
+    seen: bool,
+}
+
+/// How long a call dialled here may take to be told by the phone.
+const DIAL_SEEN: Duration = Duration::from_secs(10);
+/// How long the phone has to send an answered call's sound by itself, before it is asked for it.
+const SOUND_COMES: Duration = Duration::from_millis(if cfg!(test) { 50 } else { 1500 });
+/// How long the phone has to send the sound it was asked for (`take_sound`), and how often that is looked at.
+const SOUND_WITHIN: Duration = Duration::from_millis(if cfg!(test) { 400 } else { 5000 });
+const SOUND_LOOK: Duration = Duration::from_millis(if cfg!(test) { 20 } else { 200 });
+/// How long a link made for a ringing call may take to tell of that call.
+const CALL_TOLD: Duration = Duration::from_millis(if cfg!(test) { 100 } else { 1500 });
+/// BlueZ is asked to let one phone's link go at most this often: a link that comes back at once is left up, its sound
+/// turned away.
+const LET_GO_AGAIN: Duration = Duration::from_secs(if cfg!(test) { 0 } else { 5 });
+
+impl Taken {
+    fn now(seen: bool) -> Option<Taken> {
+        Some(Taken { at: Instant::now(), seen })
+    }
+
+    /// Whether it still stands: `live`, the phone has a call that has not ended.
+    fn after(self, live: bool) -> Option<Taken> {
+        if live {
+            return Some(Taken { seen: true, ..self });
+        }
+        (!self.seen && self.at.elapsed() < DIAL_SEEN).then_some(self)
+    }
+}
+
 struct Phone {
     name: String,
     caps: WelcomeCalls,
@@ -122,13 +157,17 @@ struct Phone {
     voice: Option<(String, voice::Session)>,
     /// Calls answered or dialled through the hands-free link here.
     hfp: HashSet<String>,
+    /// A call taken on this computer: only then does its sound come here (`settle`).
+    taken: Option<Taken>,
     /// When BlueZ was last asked to connect the hands-free link, and what came of it.
     bluez: Option<(Instant, String)>,
     /// Where the phone's `calls_bt` lines go while a pairing or a check listens.
     bt: Option<mpsc::Sender<Value>>,
     /// A Bluetooth pairing over Otsvet runs.
     pairing: bool,
-    /// The phone's device in BlueZ, once a pairing found it.
+    /// A pairing or a voice check needs the hands-free link up though no call is taken here: how many.
+    hold: u32,
+    /// The phone's device in BlueZ, paired: once a pairing, a check or a look found it.
     bt_device: Option<String>,
     /// The last voice check's report.
     check: Option<Value>,
@@ -156,6 +195,13 @@ async fn next_ask(first: &mut Option<Ask>, rx: &mut mpsc::Receiver<Ask>) -> Opti
 struct Inner {
     phones: Mutex<BTreeMap<String, Phone>>,
     hands: Mutex<Hands>,
+    /// One `settle` at a time.
+    settling: tokio::sync::Mutex<()>,
+    /// The phones whose calls may be taken here and their Bluetooth names, kept over restarts: their links are let go
+    /// also while the phone is not on this network.
+    known: Mutex<BTreeMap<String, String>>,
+    /// When BlueZ was last asked to let a device's link go.
+    let_go: Mutex<HashMap<String, Instant>>,
     me: Option<Arc<pair::Identity>>,
     sender_id: String,
     host: String,
@@ -209,6 +255,19 @@ fn voice_file() -> Option<std::path::PathBuf> {
     crate::config_dir().ok().map(|d| d.join("call-voice"))
 }
 
+/// Where the phones of `Inner::known` are kept: a line each, the id, a tab, the Bluetooth name.
+fn known_file() -> Option<std::path::PathBuf> {
+    crate::config_dir().ok().map(|d| d.join("call-phones"))
+}
+
+fn known_read(s: &str) -> BTreeMap<String, String> {
+    s.lines()
+        .filter_map(|l| l.split_once('\t'))
+        .filter(|(id, name)| !id.is_empty() && !name.trim().is_empty())
+        .map(|(id, name)| (id.to_string(), name.trim().to_string()))
+        .collect()
+}
+
 /// Starts calls in otsvetd: `dev.otsvet.Calls1` at `PATH` on `conn`, the notifications' buttons, and the watch for
 /// phones among the receivers.
 pub async fn start(
@@ -225,16 +284,26 @@ pub async fn start(
     let hub = Hub::new(me, sender_id, host, Some(st));
     hub.0.voice_on.store(voice_on, Ordering::Relaxed);
     otsvet_proto::crash::set_context("voice_over_net", if voice_on { "on" } else { "off" });
+    if let Some(s) = known_file().and_then(|f| std::fs::read_to_string(f).ok()) {
+        // Only those still paired with.
+        let paired = |id: &String| {
+            crate::config_dir().is_ok_and(|d| pair::pinned_fp(&d, id).is_some())
+        };
+        *lock(&hub.0.known) = known_read(&s).into_iter().filter(|(id, _)| paired(id)).collect();
+    }
     *lock(&hub.0.dbus) = Some(conn.clone());
     if let Err(e) = conn.object_server().at(PATH, Api(hub.clone())).await {
         eprintln!("[otsvetd] calls: no {PATH} on D-Bus ({e})");
     }
     let _ = HUB.set(hub.clone());
     tokio::spawn(hub.clone().buttons(conn.clone()));
+    tokio::spawn(hub.clone().links(conn.clone()));
     tokio::spawn(async move {
         tokio::time::sleep(Duration::from_secs(5)).await;
         loop {
             hub.look(false).await;
+            // PipeWire started anew, a call dialled here that never came: put right here at the latest.
+            hub.settle().await;
             tokio::time::sleep(Duration::from_secs(20)).await;
         }
     });
@@ -273,6 +342,9 @@ impl Hub {
         Hub(Arc::new(Inner {
             phones: Mutex::default(),
             hands: Mutex::default(),
+            settling: tokio::sync::Mutex::default(),
+            known: Mutex::default(),
+            let_go: Mutex::default(),
             me,
             sender_id: sender_id.into(),
             host: host.into(),
@@ -388,9 +460,11 @@ impl Hub {
                     cmd: tx,
                     voice: None,
                     hfp: HashSet::new(),
+                    taken: None,
                     bluez: None,
                     bt: None,
                     pairing: false,
+                    hold: 0,
                     bt_device: None,
                     check: None,
                     offered: false,
@@ -531,6 +605,8 @@ impl Hub {
             return Lost::Idle;
         }
         eprintln!("[otsvetd] calls: subscribed to {} ({mode})", t.name);
+        self.remember(id);
+        self.settle().await;
         self.changed().await;
         self.phones_changed().await;
         if mode == proto::VOICE {
@@ -646,10 +722,7 @@ impl Hub {
                             (Some("stopped"), _) if v["reason"] == "phone" => {
                                 // The person took the call on the phone: its sound stays there.
                                 self.voice_ended(id, "taken to the phone").await;
-                                let address = lock(&self.0.phones).get(id).and_then(bt_address);
-                                if !cfg!(test) {
-                                    level::hfp_release(address.as_deref()).await;
-                                }
+                                self.take(id, None).await;
                                 self.changed().await;
                             }
                             (Some("stopped"), _) => self.voice_ended(id, "the phone stopped it").await,
@@ -769,30 +842,13 @@ impl Hub {
         if voice_over {
             self.voice_ended(id, "the call ended").await;
         }
+        self.settle().await;
         // A call up: its voice, where it comes here over hands-free, kept at a common loudness (level.rs).
         let up = now.calls.iter().any(|c| c.state == proto::ACTIVE);
-        let address = lock(&self.0.phones).get(id).and_then(|p| {
-            p.bt_device
-                .as_deref()?
-                .rsplit_once("dev_")
-                .map(|(_, a)| a.to_string())
-        });
-        let start = {
-            let mut levels = lock(&self.0.levels);
-            if !up {
-                levels.remove(id);
-                None
-            } else if levels.contains_key(id) || cfg!(test) {
-                None
-            } else {
-                let (tx, rx) = oneshot::channel();
-                levels.insert(id.to_string(), tx);
-                Some(rx)
-            }
-        };
-        if let Some(rx) = start {
-            tokio::spawn(level::keep(address, rx));
-            tokio::spawn(self.clone().meters(id.to_string()));
+        if !up {
+            lock(&self.0.levels).remove(id);
+        } else if !lock(&self.0.levels).contains_key(id) {
+            self.keep_level(id);
         }
         // A call ringing in: this computer rings too, where it is set to tell of calls.
         let ringing = now.calls.iter().any(|c| c.state == proto::RINGING);
@@ -814,6 +870,290 @@ impl Hub {
         }
         self.notes(id, &now.calls).await;
         self.changed().await;
+    }
+
+    /// Keeps the loudness of the voice of phone `id`'s call (level.rs), from the start when that ran already: it waits
+    /// for the voice only a while, and a call's voice may be brought here later.
+    fn keep_level(&self, id: &str) {
+        if cfg!(test) {
+            return;
+        }
+        let address = lock(&self.0.phones).get(id).and_then(bt_address);
+        let (tx, rx) = oneshot::channel();
+        let ran = lock(&self.0.levels).insert(id.to_string(), tx).is_some();
+        tokio::spawn(level::keep(address, rx));
+        if !ran {
+            tokio::spawn(self.clone().meters(id.to_string()));
+        }
+    }
+
+    // ---------- whose sound a call's is ----------
+
+    /// This computer is on the phone over Bluetooth only for a call taken here (`Phone::taken`): any other time its
+    /// hands-free link is let go, so that the phone has no computer to send its sound to. A link that comes up by
+    /// itself (the phone came near) turns the sound away (PipeWire's `RejectSCO`) and is let go at once. The one place
+    /// this is set, one at a time: what was wanted last is what stands. Only the links of phones in `voice`.
+    async fn settle(&self) {
+        struct Of {
+            bt_name: Option<String>,
+            /// The phone tells its calls now: with none taken here, no sound of its is wanted here.
+            told: bool,
+            taken: bool,
+            hold: bool,
+            /// Remembered only (`Inner::known`): its link is told by its address or name, never by being the only one.
+            known: bool,
+        }
+        let _one = self.0.settling.lock().await;
+        let of: Vec<Of> = {
+            let mut phones = lock(&self.0.phones);
+            let mut of: Vec<Of> = phones
+                .values_mut()
+                .filter(|p| p.caps.mode() == proto::VOICE)
+                .map(|p| {
+                    // Without a connection nothing is known of its calls: it stands.
+                    if p.connected {
+                        let live = p.calls.iter().any(|c| !c.ended());
+                        p.taken = p.taken.and_then(|t| t.after(live));
+                    }
+                    Of {
+                        bt_name: p.caps.bt_name.clone(),
+                        told: p.connected,
+                        taken: p.taken.is_some(),
+                        hold: p.hold > 0,
+                        known: false,
+                    }
+                })
+                .collect();
+            for (id, name) in lock(&self.0.known).iter() {
+                if phones.get(id).is_none_or(|p| p.caps.mode() != proto::VOICE) {
+                    of.push(Of { bt_name: Some(name.clone()), told: false, taken: false, hold: false, known: true });
+                }
+            }
+            of
+        };
+        if of.is_empty() {
+            return;
+        }
+        let (Some(t), hands) = self.hands().await else {
+            return;
+        };
+        if hands.gateways.is_empty() {
+            return;
+        }
+        let system = lock(&self.0.system).clone();
+        for o in of {
+            let device = match (&system, &o.bt_name) {
+                (Some(s), Some(n)) => btpair::device(s, None, Some(n)).await,
+                _ => None,
+            };
+            let Some(g) = link_of(&hands, o.bt_name.as_deref(), device.as_ref(), o.known) else {
+                continue;
+            };
+            let away = !o.taken;
+            if g.rejects == Some(!away) {
+                match t.reject_sound(&g.path, away).await {
+                    Ok(()) => eprintln!(
+                        "[otsvetd] calls: the hands-free link {}",
+                        if away { "leaves calls' sound on the phone" } else { "takes the call's sound" }
+                    ),
+                    Err(e) => eprintln!("[otsvetd] calls: whose sound a call's is: {e}"),
+                }
+            }
+            // Sound running of a phone that tells nothing now may be a call taken here before its network went.
+            if !away || o.hold || (g.sounding && !o.told) {
+                continue;
+            }
+            let (Some(system), Some(d)) = (&system, device) else { continue };
+            {
+                let mut at = lock(&self.0.let_go);
+                if at.get(&d.path).is_some_and(|t| t.elapsed() < LET_GO_AGAIN) {
+                    continue;
+                }
+                at.insert(d.path.clone(), Instant::now());
+            }
+            match bluez::disconnect_hfp(system, &d.path).await {
+                Ok(()) => eprintln!("[otsvetd] calls: no call is taken here: the hands-free link is let go"),
+                Err(e) => eprintln!("[otsvetd] calls: the hands-free link was not let go ({e})"),
+            }
+        }
+    }
+
+    /// Keeps (or drops) phone `id` among those whose links are let go (`Inner::known`), as its setting is now.
+    fn remember(&self, id: &str) {
+        let name = lock(&self.0.phones)
+            .get(id)
+            .filter(|p| p.caps.mode() == proto::VOICE)
+            .and_then(|p| p.caps.bt_name.as_deref().map(|n| n.replace(['\t', '\n', '\r'], " ")));
+        let text = {
+            let mut known = lock(&self.0.known);
+            if known.get(id) == name.as_ref() {
+                return;
+            }
+            match name {
+                Some(n) => known.insert(id.to_string(), n),
+                None => known.remove(id),
+            };
+            known.iter().map(|(id, n)| format!("{id}\t{n}\n")).collect::<String>()
+        };
+        if self.0.st.is_none() {
+            return;
+        }
+        if let Some(Err(e)) = known_file().map(|f| std::fs::write(f, text)) {
+            eprintln!("[otsvetd] calls: the phones were not kept ({})", e.kind());
+        }
+    }
+
+    /// Marks the call of phone `id` as taken on this computer, or not (None), and sets its link so.
+    async fn take(&self, id: &str, taken: Option<Taken>) {
+        let device = lock(&self.0.phones).get_mut(id).and_then(|p| {
+            p.taken = taken;
+            p.bt_device.clone()
+        });
+        // Wanted by the person: now, not in a while.
+        if let (None, Some(d)) = (taken, device) {
+            lock(&self.0.let_go).remove(&d);
+        }
+        self.settle().await;
+    }
+
+    /// A pairing or a check begins (`on`) or ends for phone `id`: its link stays up meanwhile.
+    fn hold(&self, id: &str, on: bool) {
+        if let Some(p) = lock(&self.0.phones).get_mut(id) {
+            p.hold = if on { p.hold + 1 } else { p.hold.saturating_sub(1) };
+        }
+    }
+
+    /// A call was answered here: a phone that offered its sound while it rang (its own ringtone) was turned away then
+    /// and may not offer it again, so it is asked for when it does not come by itself.
+    async fn bring_sound(self, id: String) {
+        for _ in 0..3 {
+            tokio::time::sleep(SOUND_COMES).await;
+            let bt = match lock(&self.0.phones).get(&id) {
+                Some(p) if p.taken.is_some() => p.caps.bt_name.clone(),
+                _ => return,
+            };
+            let (Some(t), hands) = self.hands().await else {
+                return;
+            };
+            let Some(g) = plan::gateway(&hands, bt.as_deref()) else {
+                return;
+            };
+            if g.rejects.is_none() || g.sounding {
+                return;
+            }
+            let up = lock(&self.0.phones)
+                .get(&id)
+                .is_some_and(|p| p.calls.iter().any(|c| c.state == proto::ACTIVE));
+            if !up && !g.calls.iter().any(|c| c.state == "active") {
+                continue;
+            }
+            match t.ask_sound(&g.path).await {
+                Ok(()) => eprintln!("[otsvetd] calls: the phone is asked for the call's sound"),
+                Err(e) => eprintln!("[otsvetd] calls: the call's sound: {e}"),
+            }
+        }
+    }
+
+    /// Brings the sound of a call that goes on the phone to this computer; it stays until the call ends or the person
+    /// takes it back on the phone. When the phone does not give it, all is as it was.
+    pub async fn take_sound(&self, phone: &str, call: &str) -> Result<(), String> {
+        let fits = |c: &Call| matches!(c.state.as_str(), proto::ACTIVE | proto::DIALING);
+        let id = self.phone(phone, call, fits)?;
+        let (c, caps) = self.call(&id, call, fits, "no call is active")?;
+        if !fits(&c) {
+            return Err("that call is not active".into());
+        }
+        if caps.mode() != proto::VOICE {
+            return Err(format!("{NOT_VOICE} (otsvetctl setup voice)"));
+        }
+        let bt = caps.bt_name.as_deref();
+        let (_, hands) = self.hands().await;
+        let fresh = plan::gateway(&hands, bt).is_none();
+        // Before the link: made for this call, it must not be let go, and the phone may send the sound at once.
+        let before = {
+            let mut phones = lock(&self.0.phones);
+            let p = phones.get_mut(&id).ok_or("the phone is gone")?;
+            // The person asks: BlueZ is asked again, whatever came of it before.
+            p.bluez = None;
+            p.taken
+        };
+        self.take(&id, Taken::now(true)).await;
+        let (t, hands) = self.hands_for(&id, &caps).await;
+        let (Some(t), Some(g)) = (t, plan::gateway(&hands, bt)) else {
+            self.take(&id, before).await;
+            let why = lock(&self.0.phones).get(&id).and_then(|p| p.bluez.as_ref().map(|b| b.1.clone()));
+            self.changed().await;
+            return Err(why.unwrap_or_else(|| "this computer is not the phone's Bluetooth hands-free now".into()));
+        };
+        self.settle().await;
+        let sounds = |within: Duration| async move {
+            let until = Instant::now() + within;
+            loop {
+                let (_, hands) = self.hands().await;
+                if plan::gateway(&hands, bt).is_some_and(|g| g.sounding) {
+                    return true;
+                }
+                if Instant::now() > until {
+                    return false;
+                }
+                tokio::time::sleep(SOUND_LOOK).await;
+            }
+        };
+        // A phone moves a call's sound to a hands-free that just came by itself; else it is asked.
+        let mut done = Ok(());
+        if !g.sounding && !(fresh && sounds(SOUND_COMES).await) {
+            let asked = t.ask_sound(&g.path).await;
+            if !sounds(SOUND_WITHIN).await {
+                done = Err(asked.err().unwrap_or_else(|| "the phone did not give the call's sound".into()));
+            }
+        }
+        match &done {
+            Ok(()) => {
+                eprintln!("[otsvetd] calls: the sound was brought here: {}", c.log());
+                self.keep_level(&id);
+            }
+            Err(e) => {
+                eprintln!("[otsvetd] calls: the sound was not brought here: {e}");
+                self.take(&id, before).await;
+            }
+        }
+        self.changed().await;
+        done
+    }
+
+    /// Gives the sound of a call taken here back to the phone, where the call goes on; it can be brought here again.
+    pub async fn return_sound(&self, phone: &str, call: &str) -> Result<(), String> {
+        let fits = |c: &Call| !c.ended() && !c.ringing();
+        let id = self.phone(phone, call, fits)?;
+        let (c, _) = self.call(&id, call, fits, "no call is active")?;
+        if !fits(&c) {
+            return Err("that call is not active".into());
+        }
+        if lock(&self.0.phones).get(&id).is_some_and(|p| p.voice.is_some()) {
+            self.voice_stop(&id).await?;
+        }
+        self.take(&id, None).await;
+        eprintln!("[otsvetd] calls: the sound was given back to the phone: {}", c.log());
+        self.changed().await;
+        Ok(())
+    }
+
+    /// A hands-free link that comes up (the computer woke, the phone came near) is set at once.
+    async fn links(self, conn: Connection) {
+        let rule = zbus::MatchRule::builder()
+            .msg_type(zbus::message::Type::Signal)
+            .interface("org.freedesktop.DBus.ObjectManager")
+            .and_then(|b| b.member("InterfacesAdded"))
+            .and_then(|b| b.path(telephony::PW_ROOT))
+            .map(|b| b.build());
+        let Ok(rule) = rule else { return };
+        let Ok(mut added) = zbus::MessageStream::for_match_rule(rule, &conn, None).await else {
+            eprintln!("[otsvetd] calls: new hands-free links are not heard of at once");
+            return;
+        };
+        while added.next().await.is_some() {
+            self.settle().await;
+        }
     }
 
     // ---------- notifications ----------
@@ -1018,6 +1358,18 @@ impl Hub {
         if plan::gateway(&hands, bt.as_deref()).is_some() {
             return;
         }
+        // Paired already: the link is made when a call is taken here.
+        let system = lock(&self.0.system).clone();
+        if let (Some(s), Some(bt)) = (system, bt.as_deref()) {
+            if let Some(d) = btpair::device(&s, None, Some(bt)).await {
+                if let Some(p) = lock(&self.0.phones).get_mut(id) {
+                    p.bt_device = Some(d.path);
+                }
+                self.changed().await;
+                self.phones_changed().await;
+                return;
+            }
+        }
         if let Some(p) = lock(&self.0.phones).get_mut(id) {
             p.offered = true;
         }
@@ -1068,6 +1420,8 @@ impl Hub {
             }
             p.caps.mode().to_string()
         };
+        self.remember(id);
+        self.settle().await;
         // The notifications follow what may be done now.
         self.changed().await;
         self.phones_changed().await;
@@ -1126,6 +1480,15 @@ impl Hub {
     /// runs the voice check. Gives a JSON report: `ok`, `paired`, `was_bonded`, `reason`, `detail`, `check`.
     pub async fn pair_bluetooth(&self, phone: &str) -> Result<String, String> {
         let id = self.phone(phone, "", |_| false)?;
+        self.hold(&id, true);
+        let r = self.pair_bluetooth_now(&id).await;
+        self.hold(&id, false);
+        self.settle().await;
+        r
+    }
+
+    async fn pair_bluetooth_now(&self, id: &str) -> Result<String, String> {
+        let id = id.to_string();
         let system = lock(&self.0.system).clone();
         let (rx, bt_name) = {
             let mut phones = lock(&self.0.phones);
@@ -1371,7 +1734,16 @@ impl Hub {
         if caps.mode() != proto::VOICE {
             return Err(format!("{NOT_VOICE}: otsvetctl call setup voice"));
         }
-        Ok(self.check(&id).await.to_string())
+        // The link is up only for a call: made for the check, and let go after it.
+        self.hold(&id, true);
+        if let Some(p) = lock(&self.0.phones).get_mut(&id) {
+            p.bluez = None;
+        }
+        self.hands_for(&id, &caps).await;
+        let report = self.check(&id).await;
+        self.hold(&id, false);
+        self.settle().await;
+        Ok(report.to_string())
     }
 
     // ---------- what D-Bus tells ----------
@@ -1454,10 +1826,21 @@ impl Hub {
                 let (way, detail) = if p.caps.mode() != proto::VOICE {
                     ("phone", SHOWN_ONLY.to_string())
                 } else {
-                    if let (true, Some((_, why))) = (way == "phone", &p.bluez) {
+                    let mut way = way;
+                    let paired = p.bt_device.is_some() && hands.service.is_some();
+                    if way == "phone" && p.taken.is_some() && plan::gateway(&hands, p.caps.bt_name.as_deref()).is_some_and(|g| g.sounding) {
+                        // The link tells of no such call, but its sound runs here.
+                        way = "hfp";
+                        detail = "over Bluetooth hands-free".into();
+                    } else if let (true, Some((_, why))) = (way == "phone", &p.bluez) {
                         detail = format!("control only: {why}");
+                    } else if way == "phone" && paired && c.ringing() {
+                        way = "hfp";
+                        detail = "over Bluetooth hands-free, once answered here".into();
+                    } else if way == "phone" && paired {
+                        detail = plan::ON_PHONE.into();
                     }
-                    if way == "phone" {
+                    if way == "phone" && !paired && detail != plan::ON_PHONE {
                         detail = format!(
                             "{detail}; to hear it here, pair over Bluetooth: otsvetctl call pair"
                         );
@@ -1465,9 +1848,17 @@ impl Hub {
                     (way, detail)
                 };
                 let shown = plan::state(&hands, p.caps.bt_name.as_deref(), c);
+                // Its sound can be brought here (`TakeSound`).
+                let can_take = p.caps.mode() == proto::VOICE
+                    && way == "phone"
+                    && (detail == plan::ON_PHONE || (p.bt_device.is_some() && hands.service.is_some()))
+                    && matches!(shown, proto::ACTIVE | proto::DIALING);
+                // Its sound is here and can go back to the phone (`ReturnSound`).
+                let can_return = way != "phone" && matches!(shown, proto::ACTIVE | proto::DIALING | proto::HELD);
                 let mut row = json!({
                     "phone": id, "phone_name": p.name, "id": c.id, "state": shown, "muted": p.muted,
-                    "voice": way, "voice_detail": detail,
+                    "voice": way, "voice_detail": detail, "can_take": can_take,
+                    "can_return": can_return,
                 });
                 for (k, v) in [
                     ("dir", &c.dir),
@@ -1514,7 +1905,12 @@ impl Hub {
                             hands.service.unwrap_or("?")
                         ),
                     ),
+                    (None, Some((_, why))) if p.bt_device.is_some() => (false, format!("control only: {why}")),
                     (None, Some((_, why))) => (false, format!("control only: {why}; {PAIR_HINT}")),
+                    (None, None) if p.bt_device.is_some() && hands.service.is_some() => (
+                        true,
+                        "paired over Bluetooth: connected only for a call taken here".into(),
+                    ),
                     (None, None) => (
                         false,
                         match plan::dial(&hands, bt) {
@@ -1786,7 +2182,11 @@ impl Hub {
                 *lock(&self.0.hands) = hands.clone();
             }
             let found = plan::gateway(&hands, Some(bt)).is_some();
+            let device = btpair::device(&system, None, Some(bt)).await;
             if let Some(p) = lock(&self.0.phones).get_mut(id) {
+                if let Some(d) = device {
+                    p.bt_device = Some(d.path);
+                }
                 p.bluez = (!found).then(|| (Instant::now(), outcome.words()));
             }
         }
@@ -1806,25 +2206,51 @@ impl Hub {
                 "{NOT_VOICE}: to take them here, otsvetctl call setup voice"
             ));
         }
-        let (t, hands) = self.hands_for(&id, &caps).await;
-        if let (Some(t), Step::HfCall(path)) =
-            (&t, plan::on_call(&hands, caps.bt_name.as_deref(), &c))
-        {
-            match t.answer(&path).await {
-                Ok(()) => {
-                    eprintln!(
-                        "[otsvetd] calls: answered over Bluetooth hands-free: {}",
-                        c.log()
-                    );
-                    if let Some(p) = lock(&self.0.phones).get_mut(&id) {
-                        p.hfp.insert(c.id.clone());
+        // Taken before the link is made and before the answer: the phone sends the sound at once.
+        self.take(&id, Taken::now(true)).await;
+        let bt = caps.bt_name.as_deref();
+        let (t, mut hands) = self.hands_for(&id, &caps).await;
+        self.settle().await;
+        let linked = plan::gateway(&hands, bt).is_some_and(|g| g.rejects.is_some());
+        if let Some(t) = &t {
+            // A link made just now tells of the ringing call a moment later.
+            let until = Instant::now() + CALL_TOLD;
+            while linked
+                && matches!(plan::on_call(&hands, bt, &c), Step::Net(_))
+                && Instant::now() < until
+            {
+                tokio::time::sleep(SOUND_LOOK).await;
+                hands = self.hands().await.1;
+            }
+            if let Step::HfCall(path) = plan::on_call(&hands, bt, &c) {
+                match t.answer(&path).await {
+                    Ok(()) => {
+                        eprintln!(
+                            "[otsvetd] calls: answered over Bluetooth hands-free: {}",
+                            c.log()
+                        );
+                        if let Some(p) = lock(&self.0.phones).get_mut(&id) {
+                            p.hfp.insert(c.id.clone());
+                        }
+                        tokio::spawn(self.clone().bring_sound(id));
+                        return Ok(());
                     }
-                    return Ok(());
+                    // The service's refusal names no number (telephony.rs).
+                    Err(e) => eprintln!("[otsvetd] calls: {e}; answering over Otsvet"),
                 }
-                // The service's refusal names no number (telephony.rs).
-                Err(e) => eprintln!("[otsvetd] calls: {e}; answering over Otsvet"),
             }
         }
+        if linked {
+            // The link is up but does not answer: answered over Otsvet, the sound comes over the link all the same.
+            if let Err(e) = self.luch(&id, &caps, CallCmd::answer(&c.id)).await {
+                self.take(&id, None).await;
+                return Err(e);
+            }
+            eprintln!("[otsvetd] calls: answered over Otsvet, the sound over hands-free: {}", c.log());
+            tokio::spawn(self.clone().bring_sound(id));
+            return Ok(());
+        }
+        self.take(&id, None).await;
         self.luch(&id, &caps, CallCmd::answer(&c.id)).await?;
         eprintln!("[otsvetd] calls: answered over Otsvet: {}", c.log());
         if self.0.voice_on.load(Ordering::Relaxed) && caps.voice_net() {
@@ -1906,16 +2332,23 @@ impl Hub {
         let cmd = CallCmd::dial(number)?;
         let id = self.phone(phone, "", |_| false)?;
         let caps = self.caps(&id)?;
+        // Taken before the link is made, so that it is not let go, and anew once it is there.
+        let before = lock(&self.0.phones).get(&id).and_then(|p| p.taken);
+        self.take(&id, Taken::now(false)).await;
         let (t, hands) = self.hands_for(&id, &caps).await;
         if let (Some(t), Step::HfGateway(g)) = (&t, plan::dial(&hands, caps.bt_name.as_deref())) {
+            self.take(&id, Taken::now(false)).await;
             match t.dial(&g, cmd.number.as_deref().unwrap_or_default()).await {
                 Ok(()) => {
                     eprintln!("[otsvetd] calls: dialled over Bluetooth hands-free: {cmd:?}");
                     return Ok(());
                 }
-                Err(e) => eprintln!("[otsvetd] calls: {e}; dialling over Otsvet"),
+                Err(e) => {
+                    eprintln!("[otsvetd] calls: {e}; dialling over Otsvet");
+                }
             }
         }
+        self.take(&id, before).await;
         self.luch(&id, &caps, cmd.clone()).await?;
         eprintln!("[otsvetd] calls: dialled over Otsvet: {cmd:?}");
         Ok(())
@@ -1927,7 +2360,12 @@ impl Hub {
         let talking = |c: &Call| c.state == proto::ACTIVE;
         let id = self.phone(phone, call, talking)?;
         let (c, caps) = self.call(&id, call, talking, "no call is active")?;
-        let (t, hands) = self.hands_for(&id, &caps).await;
+        // A link is not made for tones: a call on the phone stays there.
+        let (t, hands) = if caps.mode() == proto::VOICE {
+            self.hands().await
+        } else {
+            (None, Hands::default())
+        };
         match plan::tones(&hands, caps.bt_name.as_deref(), caps.can("tones"), &c)? {
             Step::HfGateway(g) => match t {
                 Some(t) => t.tones(&g, &tones).await,
@@ -2126,6 +2564,25 @@ impl Hub {
     }
 }
 
+/// The hands-free link of the phone named `bt_name`: by its device's address, else its name; for one that is `known`
+/// only by its name, never just because it is the only link there is.
+fn link_of<'a>(
+    hands: &'a Hands,
+    bt_name: Option<&str>,
+    device: Option<&btpair::Device>,
+    known: bool,
+) -> Option<&'a plan::Gateway> {
+    if let Some(d) = device.filter(|d| !d.address.is_empty()) {
+        let same = |g: &&plan::Gateway| g.address.as_deref().is_some_and(|a| a.eq_ignore_ascii_case(&d.address));
+        if let Some(g) = hands.gateways.iter().find(same) {
+            return Some(g);
+        }
+    }
+    plan::gateway(hands, bt_name)
+        .filter(|g| device.is_none() || g.address.is_none())
+        .filter(|g| !known || g.name.is_some())
+}
+
 /// How a subscription's connection ended.
 enum Lost {
     /// The receiver says nothing of calls to this computer (no phone, or the pairing is gone): no more tries.
@@ -2215,7 +2672,8 @@ fn failed<T>(r: Result<T, String>) -> fdo::Result<T> {
 #[interface(name = "dev.otsvet.Calls1")]
 impl Api {
     /// Every call of every phone, a JSON array: `phone`, `phone_name`, `id`, `state`, `dir`, `end`, `number`,
-    /// `name`, `line`, `muted`, `voice` (`hfp`, `otsvet` or `phone`) and `voice_detail`.
+    /// `name`, `line`, `muted`, `voice` (`hfp`, `otsvet` or `phone`), `voice_detail`, `can_take` (`TakeSound` can
+    /// bring its sound here) and `can_return` (`ReturnSound` can give it back to the phone).
     async fn calls(&self) -> String {
         self.0.calls_json().await
     }
@@ -2263,6 +2721,16 @@ impl Api {
 
     async fn answer(&self, phone: String, call: String) -> fdo::Result<()> {
         failed(self.0.answer(&phone, &call).await)
+    }
+
+    /// Brings the sound of a call answered or dialled on the phone to this computer, until it ends (up to 10 s).
+    async fn take_sound(&self, phone: String, call: String) -> fdo::Result<()> {
+        failed(self.0.take_sound(&phone, &call).await)
+    }
+
+    /// Gives the sound of a call taken here back to the phone; the call goes on there.
+    async fn return_sound(&self, phone: String, call: String) -> fdo::Result<()> {
+        failed(self.0.return_sound(&phone, &call).await)
     }
 
     async fn decline(&self, phone: String, call: String) -> fdo::Result<()> {

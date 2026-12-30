@@ -188,6 +188,10 @@ computer's, as after `pair`.
 does `answer`, `dial`, `hangup` and `tones` through it, so that the phone sends the voice to the computer as to a
 headset; it finds the phone's call there by its state and number, or by `bt_name`. With no such link the commands
 go over Otsvet and the voice stays on the phone: the computer says so ("control only"), it never pretends.
+Being paired does not take the voice: the computer makes the hands-free link only for a call answered or dialled on it,
+or one its person brings there, and lets it go when that call ends or its person gives it back to the phone. A link
+that comes up by itself is let go, its sound turned away meanwhile (PipeWire's `RejectSCO`), so that a call answered or
+dialled on the phone stays on the phone.
 
 **Voice over Otsvet (experimental).** Off by default, and only where the phone can take a call's voice at all: an
 Android phone needs shell-level access (Shizuku) for `CALL_AUDIO_INTERCEPTION` on Android 13+, and a modem that

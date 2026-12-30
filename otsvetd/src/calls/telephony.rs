@@ -22,8 +22,10 @@ use super::plan::{Gateway, Hands, HfCall};
 const WITHIN: Duration = Duration::from_secs(3);
 
 const PW: &str = "org.pipewire.Telephony";
-const PW_ROOT: &str = "/org/pipewire/Telephony";
+pub const PW_ROOT: &str = "/org/pipewire/Telephony";
 const PW_AG: &str = "org.pipewire.Telephony.AudioGateway1";
+/// The sound of an AudioGateway1, on the same object: `State`, `RejectSCO`, `Activate`.
+const PW_SOUND: &str = "org.pipewire.Telephony.AudioGatewayTransport1";
 const PW_CALL: &str = "org.pipewire.Telephony.Call1";
 const OFONO: &str = "org.ofono";
 const OFONO_VCM: &str = "org.ofono.VoiceCallManager";
@@ -133,10 +135,30 @@ impl Telephony {
         B: serde::Serialize + zbus::zvariant::DynamicType + Sync,
         R: for<'d> zbus::zvariant::DynamicDeserialize<'d>,
     {
+        let m = self.asked(path, iface, member, body).await?;
+        m.body().deserialize::<R>().map_err(|_| {
+            format!(
+                "the {} telephony service answered something else",
+                self.word()
+            )
+        })
+    }
+
+    /// Calls the service; its answer as it is.
+    async fn asked<B>(
+        &self,
+        path: &str,
+        iface: &str,
+        member: &str,
+        body: &B,
+    ) -> Result<zbus::Message, String>
+    where
+        B: serde::Serialize + zbus::zvariant::DynamicType + Sync,
+    {
         let asked = self
             .conn
             .call_method(Some(self.kind.dest()), path, Some(iface), member, body);
-        let m = tokio::time::timeout(WITHIN, asked)
+        tokio::time::timeout(WITHIN, asked)
             .await
             .map_err(|_| format!("the {} telephony service did not answer", self.word()))?
             // The service's own words: a D-Bus error's name and text, never what was dialled.
@@ -147,13 +169,7 @@ impl Telephony {
                     name.as_str()
                 ),
                 _ => format!("the {} telephony service could not be asked", self.word()),
-            })?;
-        m.body().deserialize::<R>().map_err(|_| {
-            format!(
-                "the {} telephony service answered something else",
-                self.word()
-            )
-        })
+            })
     }
 
     /// The gateways and their calls now. A service that does not answer has none.
@@ -185,11 +201,19 @@ impl Telephony {
         let mut calls: Vec<HfCall> = Vec::new();
         for (path, ifaces) in &root {
             if let Some(p) = ifaces.get(PW_AG) {
+                let sound = ifaces.get(PW_SOUND);
                 gateways.push(Gateway {
                     path: path.to_string(),
                     // Whichever of these a version has; none: the gateway is told by its calls alone.
                     name: text(p, "Name").or_else(|| text(p, "Alias")),
                     calls: Vec::new(),
+                    address: text(p, "Address"),
+                    rejects: sound
+                        .and_then(|s| s.get("RejectSCO"))
+                        .and_then(|v| bool::try_from(v).ok()),
+                    sounding: sound
+                        .and_then(|s| text(s, "State"))
+                        .is_some_and(|s| matches!(s.as_str(), "pending" | "active")),
                 });
             }
             if let Some(p) = ifaces.get(PW_CALL) {
@@ -239,6 +263,7 @@ impl Telephony {
                 path: path.to_string(),
                 name: text(&p, "Name"),
                 calls: calls.iter().map(|(c, p)| hf_call(c.as_str(), p)).collect(),
+                ..Default::default()
             });
         }
         gateways.sort_by(|a, b| a.path.cmp(&b.path));
@@ -254,13 +279,17 @@ impl Telephony {
         self.call(path, self.kind.call(), "Hangup", &()).await
     }
 
-    /// Dials through the phone at `gateway`.
+    /// Dials through the phone at `gateway`. The answer is the new call's path, of no use here: an answer that is no
+    /// error is a call dialled, and must never be dialled again another way.
     pub async fn dial(&self, gateway: &str, number: &str) -> Result<(), String> {
         match self.kind {
-            Kind::PipeWire => self.call(gateway, PW_AG, "Dial", &(number,)).await,
+            Kind::PipeWire => self
+                .asked(gateway, PW_AG, "Dial", &(number,))
+                .await
+                .map(|_| ()),
             // The second argument is hide_callerid: "" leaves it to the network.
             Kind::Ofono => self
-                .call::<_, OwnedObjectPath>(gateway, OFONO_VCM, "Dial", &(number, ""))
+                .asked(gateway, OFONO_VCM, "Dial", &(number, ""))
                 .await
                 .map(|_| ()),
         }
@@ -276,6 +305,24 @@ impl Telephony {
     pub async fn multi(&self, gateway: &str, what: super::plan::Multi) -> Result<(), String> {
         self.call(gateway, self.kind.gateway(), what.method(), &())
             .await
+    }
+
+    /// Has the link at `gateway` turn the phone's sound away (`on`) or let it in: turned away, a call's voice stays on
+    /// the phone while the link still tells of the call and drives it. Sound that runs already is left alone.
+    /// PipeWire only (`Gateway::rejects` is None elsewhere).
+    pub async fn reject_sound(&self, gateway: &str, on: bool) -> Result<(), String> {
+        self.call(
+            gateway,
+            "org.freedesktop.DBus.Properties",
+            "Set",
+            &(PW_SOUND, "RejectSCO", zbus::zvariant::Value::from(on)),
+        )
+        .await
+    }
+
+    /// Asks the phone at `gateway` for the sound of its call (HFP's AT+BCC). PipeWire only.
+    pub async fn ask_sound(&self, gateway: &str) -> Result<(), String> {
+        self.call(gateway, PW_SOUND, "Activate", &()).await
     }
 
     /// DTMF tones in the gateway's active call.
@@ -299,8 +346,9 @@ pub(crate) mod tests {
 
     #[interface(name = "org.pipewire.Telephony.AudioGateway1")]
     impl PwGateway {
-        fn dial(&self, number: String) {
+        fn dial(&self, number: String) -> OwnedObjectPath {
             self.0.lock().unwrap().push(format!("Dial {number}"));
+            OwnedObjectPath::try_from("/org/pipewire/Telephony/ag1/call2").unwrap()
         }
         fn hangup_all(&self) {
             self.0.lock().unwrap().push("HangupAll".into());
@@ -327,6 +375,33 @@ pub(crate) mod tests {
         #[zbus(property)]
         fn name(&self) -> String {
             self.1.unwrap_or_default().to_string()
+        }
+    }
+
+    /// The gateway's sound: whether it is turned away, and its state.
+    pub struct PwSound(pub Asked, pub bool, pub &'static str);
+
+    #[interface(name = "org.pipewire.Telephony.AudioGatewayTransport1")]
+    impl PwSound {
+        fn activate(&mut self) {
+            self.0.lock().unwrap().push("Activate".into());
+            // "error": a phone that says yes and sends nothing.
+            if self.2 != "error" {
+                self.2 = "active";
+            }
+        }
+        #[zbus(property)]
+        fn state(&self) -> String {
+            self.2.to_string()
+        }
+        #[zbus(property, name = "RejectSCO")]
+        fn reject_sco(&self) -> bool {
+            self.1
+        }
+        #[zbus(property, name = "RejectSCO")]
+        fn set_reject_sco(&mut self, on: bool) {
+            self.0.lock().unwrap().push(format!("RejectSCO {on}"));
+            self.1 = on;
         }
     }
 
