@@ -23,6 +23,71 @@ impl Api {
     }
 }
 
+impl Api {
+    /// Pairing, up to the code the phone shows; a failure as its code and words.
+    async fn begin(&self, id: &str) -> Result<Value, (&'static str, String)> {
+        let (r, going) = {
+            let st = self.st.lock().await;
+            let r = st.found.get(id).cloned().ok_or_else(|| ("unknown", format!("no such phone: {id}")))?;
+            (r, st.codes.contains_key(id).then(|| st.pairing.get(id).cloned()).flatten())
+        };
+        // The phone shows its code already.
+        if let Some(state) = going {
+            return Ok(state);
+        }
+        let broken = |e: std::io::Error| ("broken", e.to_string());
+        let dir = crate::config_dir().map_err(broken)?;
+        // A pin kept here is no proof that the phone still knows this computer: it is asked, and one that has
+        // forgotten it answers with a new pairing.
+        let pinned = pair::pinned_fp(&dir, id);
+        let unreachable = |e: String| ("unreachable", format!("{} ({}): {e}", r.name, r.address));
+        let a = SocketAddr::new(r.address.parse().map_err(|_| unreachable("not an address".into()))?, r.tls_port);
+        let ifname = Some(r.ifname.as_str()).filter(|i| !i.is_empty());
+        let stream = crate::connect_from(a, ifname, Duration::from_secs(5)).await.map_err(|e| unreachable(e.to_string()))?;
+        let mut o = crate::open_channel(stream, &crate::hello(&self.id, &self.host, None, false), Some(&self.me), pinned)
+            .await
+            .map_err(|e| match e.kind() {
+                std::io::ErrorKind::PermissionDenied => (
+                    "changed",
+                    format!("{} is not the phone that was paired here (its key is another): forget it, then pair again", r.name),
+                ),
+                _ => unreachable(e.to_string()),
+            })?;
+        match o.first["t"].as_str().unwrap_or("") {
+            "pair" => {}
+            "pair_refused" => {
+                let f = pair::refused(&o.first);
+                return Err((pair::code(&f), pair::explain(&f, &r.name)));
+            }
+            "welcome" if pinned.is_some() => {
+                let _ = crate::send(&mut o.wr, &json!({"t": "bye"})).await;
+                let state = json!({"step": "paired", "name": r.name});
+                self.st.lock().await.pairing.insert(id.to_string(), state.clone());
+                pair_changed(&self.conn, id, &state).await;
+                return Ok(state);
+            }
+            "welcome" => {
+                return Err((
+                    "refused",
+                    format!("{} let this computer in without pairing: not trusted, nothing sent", r.name),
+                ))
+            }
+            other => return Err(("broken", format!("{}: expected pair, got {other}", r.name))),
+        }
+        let theirs = o.receiver_fp.ok_or_else(|| ("broken", "no certificate from the phone".to_string()))?;
+        let state = json!({"step": "code", "digits": o.first["digits"].as_u64().unwrap_or(6), "name": r.name});
+        let (tx, rx) = mpsc::channel(1);
+        {
+            let mut st = self.st.lock().await;
+            st.codes.insert(id.to_string(), tx);
+            st.pairing.insert(id.to_string(), state.clone());
+        }
+        pair_changed(&self.conn, id, &state).await;
+        tokio::spawn(pairing(self.st.clone(), self.conn.clone(), id.to_string(), r.name, o, self.me.fp, theirs, dir, rx));
+        Ok(state)
+    }
+}
+
 /// Tells every window that the list of phones changed.
 pub async fn phones_changed(conn: &Connection) {
     if let Ok(e) = SignalEmitter::new(conn, otsvet_proto::DBUS_PATH) {
@@ -95,49 +160,23 @@ impl Api {
     }
 
     /// Starts pairing with phone `id`: the phone shows a code. Returns {"step":"code","digits":6}, or
-    /// {"step":"paired"} when it is paired already. Then PairCode with the digits.
+    /// {"step":"paired"} when it is paired already and the phone says so too. Then PairCode with the digits. A
+    /// failure is also `Pairing`'s state, with its `code`.
     async fn pair(&self, id: String) -> fdo::Result<String> {
-        let r = self
-            .st
-            .lock()
-            .await
-            .found
-            .get(&id)
-            .cloned()
-            .ok_or_else(|| fdo::Error::InvalidArgs(format!("no such phone: {id}")))?;
-        let dir = crate::config_dir().map_err(failed)?;
-        if pair::pinned_fp(&dir, &id).is_some() {
-            return Ok(json!({"step": "paired"}).to_string());
-        }
-        let a = SocketAddr::new(r.address.parse().map_err(failed)?, r.tls_port);
-        let stream = crate::connect_from(a, Some(&r.ifname).filter(|i| !i.is_empty()).map(String::as_str), Duration::from_secs(5))
-            .await
-            .map_err(|e| fdo::Error::Failed(format!("{} ({}): {e}", r.name, r.address)))?;
-        let o = crate::open_channel(stream, &crate::hello(&self.id, &self.host, None, false), Some(&self.me), None)
-            .await
-            .map_err(failed)?;
-        match o.first["t"].as_str().unwrap_or("") {
-            "pair" => {}
-            "pair_refused" => return Err(fdo::Error::AccessDenied(pair::explain(&pair::refused(&o.first), &r.name))),
-            "welcome" => {
-                return Err(fdo::Error::AccessDenied(format!(
-                    "{} let this computer in without pairing: not trusted, nothing sent",
-                    r.name
-                )))
+        match self.begin(&id).await {
+            Ok(state) => Ok(state.to_string()),
+            Err((code, reason)) => {
+                eprintln!("[otsvetd] pairing with a phone did not begin: {code}");
+                let state = json!({"step": "failed", "code": code, "reason": reason});
+                self.st.lock().await.pairing.insert(id.clone(), state.clone());
+                pair_changed(&self.conn, &id, &state).await;
+                Err(match code {
+                    "unknown" => fdo::Error::InvalidArgs(reason),
+                    "unreachable" | "broken" => fdo::Error::Failed(reason),
+                    _ => fdo::Error::AccessDenied(reason),
+                })
             }
-            other => return Err(failed(format!("{}: expected pair, got {other}", r.name))),
         }
-        let theirs = o.receiver_fp.ok_or_else(|| failed("no certificate from the phone"))?;
-        let state = json!({"step": "code", "digits": o.first["digits"].as_u64().unwrap_or(6), "name": r.name});
-        let (tx, rx) = mpsc::channel(1);
-        {
-            let mut st = self.st.lock().await;
-            st.codes.insert(id.clone(), tx);
-            st.pairing.insert(id.clone(), state.clone());
-        }
-        pair_changed(&self.conn, &id, &state).await;
-        tokio::spawn(pairing(self.st.clone(), self.conn.clone(), id, r.name, o, self.me.fp, theirs, dir, rx));
-        Ok(state.to_string())
     }
 
     /// The code the phone shows, as typed. Both sides then pin each other's certificate; returns the welcome.
@@ -160,7 +199,7 @@ impl Api {
             .map_err(fdo::Error::AccessDenied)
     }
 
-    /// Where pairing with `id` stands: {"step": "none" | "code" | "paired" | "failed", "reason"?}.
+    /// Where pairing with `id` stands: {"step": "none" | "code" | "paired" | "failed", "code"?, "reason"?}.
     async fn pairing(&self, id: String) -> String {
         self.st.lock().await.pairing.get(&id).cloned().unwrap_or(json!({"step": "none"})).to_string()
     }
@@ -214,21 +253,21 @@ async fn pairing(
                             .flatten()
                             .unwrap_or(json!({}));
                         let _ = crate::send(&mut o.wr, &json!({"t": "bye"})).await;
-                        crate::calls::welcomed(&id, &welcome);
+                        crate::calls::paired(&id);
                         Ok(welcome.to_string())
                     }
-                    Err(e) => Err(format!("paired, but the pin was not kept: {e}")),
+                    Err(e) => Err(("broken", format!("paired, but the pin was not kept: {e}"))),
                 },
-                Err(f) => Err(pair::explain(&f, &name)),
+                Err(f) => Err((pair::code(&f), pair::explain(&f, &name))),
             };
-            let _ = reply.send(r.clone());
+            let _ = reply.send(r.clone().map_err(|(_, e)| e));
             r
         }
-        _ => Err(format!("no code typed for {name} in time")),
+        _ => Err(("code_timeout", format!("no code typed for {name} in time"))),
     };
     let state = match &done {
         Ok(_) => json!({"step": "paired", "name": name}),
-        Err(e) => json!({"step": "failed", "reason": e, "name": name}),
+        Err((code, e)) => json!({"step": "failed", "code": code, "reason": e, "name": name}),
     };
     eprintln!("[otsvetd] pairing with a phone: {}", state["step"].as_str().unwrap_or(""));
     {

@@ -10,13 +10,14 @@
 //! its hands-free profile connected, and the telephony gateway waited for. Whatever happens, the adapter's
 //! `Pairable` and its timeout are put back and the agent is unregistered.
 //!
+//! A bond only one end still has is no bond. The phone is asked first when BlueZ has it: a phone that has forgotten
+//! this computer asks its person anew at every connection, and nobody answers here, so BlueZ's half is removed and
+//! the two pair again. The phone's half cannot be removed from here: its person is told to.
+//!
 //! While otsvetd is the default agent (those 2 minutes at most), the desktop's own agent is not asked about
 //! pairings: one started by hand in that window is refused here and must be tried again after it.
 //!
-//! Tested against a fake BlueZ in this file. **Not run against a real BlueZ or a phone**: that the phone's passkey
-//! and BlueZ's are the same number shown the same way, that BlueZ asks the default agent (and not the desktop's)
-//! for an incoming pairing, and that polkit lets a user's process set `Pairable` and register an agent, are what
-//! the documentation says, not what was seen.
+//! Tested against a fake BlueZ in this file.
 
 use std::{
     collections::HashMap,
@@ -50,6 +51,8 @@ pub struct Timings {
     pub passkey: Duration,
     /// The telephony gateway may take this long to come after the profile was connected.
     pub gateway: Duration,
+    /// The phone may take this long to say whether it holds the bond BlueZ has.
+    pub ask: Duration,
 }
 
 impl Timings {
@@ -60,27 +63,43 @@ impl Timings {
                 window: Duration::from_millis(1500),
                 passkey: Duration::from_millis(300),
                 gateway: Duration::from_millis(400),
+                ask: Duration::from_millis(200),
             };
         }
         Timings {
             window: Duration::from_secs(120),
             passkey: Duration::from_secs(10),
             gateway: Duration::from_secs(15),
+            ask: Duration::from_secs(4),
         }
     }
 }
+
+/// Where a pairing is, for a window to show: `ask`, `window` (the phone is about to pair), `confirm` with the passkey
+/// both ends show, `bonded`, `connect`.
+pub type Progress<'a> = &'a (dyn Fn(&'static str, Option<&str>) + Send + Sync);
 
 /// Why a pairing failed: the protocol's reason, and words.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Fail {
     pub reason: &'static str,
     pub detail: String,
+    /// The phone's own reason, when it was the phone that ended it.
+    pub phone: Option<String>,
 }
 
-fn fail(reason: &'static str, detail: impl Into<String>) -> Fail {
+pub fn fail(reason: &'static str, detail: impl Into<String>) -> Fail {
     Fail {
         reason,
         detail: detail.into(),
+        phone: None,
+    }
+}
+
+fn phone_failed(m: &CallsBt) -> Fail {
+    Fail {
+        phone: Some(m.reason.clone().unwrap_or_else(|| "refused".into())),
+        ..fail("refused", format!("the phone: {}", m.failure()))
     }
 }
 
@@ -174,6 +193,29 @@ pub async fn device(
             connected: get::<bool>(d, "Connected").unwrap_or(false),
         })
     })
+}
+
+/// How many paired devices of that name offer hands-free calls (two phones of one model may share it).
+async fn named_so(system: &Connection, bt_name: Option<&str>) -> usize {
+    let Some(objects) = managed(system).await else { return 0 };
+    let mut n = 0;
+    for path in objects.iter().filter(|(_, i)| i.contains_key("org.bluez.Device1")).map(|(p, _)| p.to_string()) {
+        let d = device(system, Some(&path), None).await;
+        n += usize::from(d.is_some_and(|d| {
+            d.paired && bt_name.is_some_and(|b| d.alias.trim().eq_ignore_ascii_case(b.trim()))
+        }));
+    }
+    n
+}
+
+/// Has BlueZ forget the device at `path`.
+async fn remove(system: &Connection, path: &str) -> bool {
+    let (Some((adapter, _)), Ok(device)) = (path.rsplit_once("/dev_"), ObjectPath::try_from(path)) else {
+        return false;
+    };
+    let body = (device,);
+    let asked = system.call_method(Some("org.bluez"), adapter, Some("org.bluez.Adapter1"), "RemoveDevice", &body);
+    matches!(tokio::time::timeout(Duration::from_secs(5), asked).await, Ok(Ok(_)))
 }
 
 /// What the agent and the pairing share.
@@ -344,6 +386,7 @@ pub async fn pair(
     bt_name: Option<&str>,
     gateway: impl Fn() -> BoxFuture<'static, bool>,
     t: Timings,
+    progress: Progress<'_>,
 ) -> Result<Done, Fail> {
     let say = |m: CallsBt| {
         let to_phone = to_phone.clone();
@@ -383,7 +426,42 @@ pub async fn pair(
         .or_else(|| get::<String>(props, "Name"))
         .unwrap_or_default();
     let mut done = Done::default();
-    let bonded = device(system, None, bt_name).await;
+    let mut bonded = device(system, None, bt_name).await;
+    // Another bond by the phone's name stays in BlueZ: "paired" there says nothing of this pairing then.
+    let mut others = false;
+    if let Some(d) = &bonded {
+        // Does the phone still hold it? A phone that does not answer (an older one) is taken to.
+        progress("ask", None);
+        say(CallsBt::check(Some(&address))).await;
+        let answer = tokio::time::timeout(t.ask, async {
+            while let Some(v) = from_phone.recv().await {
+                let m = CallsBt::read(&v);
+                if matches!(m.state.as_deref(), Some("connected" | "bonded" | "failed")) {
+                    return Some(m);
+                }
+            }
+            None
+        })
+        .await
+        .ok()
+        .flatten();
+        match answer.as_ref().map(|m| (m, m.reason.as_deref())) {
+            Some((_, Some("not_bonded"))) => {
+                others = named_so(system, bt_name).await > 1;
+                let gone = !others && remove(system, &d.path).await;
+                eprintln!(
+                    "[otsvetd] calls: the phone has forgotten this computer's Bluetooth: pairing anew{}",
+                    if gone { ", BlueZ's old bond removed" } else { "" }
+                );
+                others |= !gone;
+                bonded = None;
+            }
+            Some((m, Some("no_bluetooth" | "no_permission" | "not_allowed"))) => {
+                return Err(failed(phone_failed(m)).await);
+            }
+            _ => {}
+        }
+    }
     let path = match bonded {
         Some(d) => {
             done.was_bonded = true;
@@ -455,7 +533,9 @@ pub async fn pair(
                      user): pair the phone in the desktop's Bluetooth settings instead",
                 ))
             } else {
+                progress("window", None);
                 say(CallsBt::pair(&address, &alias)).await;
+                let mut phone_bonded = false;
                 let end = tokio::time::Instant::now() + t.window;
                 let mut tick =
                     tokio::time::interval(Duration::from_millis(if cfg!(test) { 20 } else { 500 }));
@@ -473,13 +553,37 @@ pub async fn pair(
                         v = from_phone.recv() => {
                             let Some(v) = v else { break Err(fail("timeout", "the phone's connection ended")) };
                             if let Some(f) = heard(&v, &mut done, Some(&key_tx)) {
-                                break Err(fail("refused", format!("the phone: {}", f.failure())));
+                                break Err(phone_failed(&f));
+                            }
+                            let m = CallsBt::read(&v);
+                            match m.state.as_deref() {
+                                Some("confirm") => progress("confirm", m.passkey.as_deref()),
+                                Some("bonded") => {
+                                    phone_bonded = true;
+                                    let asked = shared.confirmed.lock().unwrap_or_else(|e| e.into_inner()).is_some();
+                                    // Bonded, and this end was asked nothing: the phone has a bond of before, which
+                                    // BlueZ has not (or the desktop's own agent answered).
+                                    if !asked && !others {
+                                        break match device(system, None, bt_name).await {
+                                            Some(d) => Ok(d.path),
+                                            None => Err(fail(
+                                                "not_bonded",
+                                                "the phone still has this computer among its paired Bluetooth devices, \
+                                                 and this computer has not: forget the computer in the phone's \
+                                                 Bluetooth settings, then pair again",
+                                            )),
+                                        };
+                                    }
+                                }
+                                _ => {}
                             }
                         }
                         _ = tick.tick() => {
                             let confirmed = shared.confirmed.lock().unwrap_or_else(|e| e.into_inner()).clone();
                             if let Some(p) = confirmed {
-                                if device(system, Some(&p), None).await.is_some_and(|d| d.paired) {
+                                if (phone_bonded || !others)
+                                    && device(system, Some(&p), None).await.is_some_and(|d| d.paired)
+                                {
                                     break Ok(p);
                                 }
                             }
@@ -530,6 +634,7 @@ pub async fn pair(
             }
             match result {
                 Ok(p) => {
+                    progress("bonded", None);
                     say(CallsBt::state("bonded")).await;
                     p
                 }
@@ -537,6 +642,7 @@ pub async fn pair(
             }
         }
     };
+    progress("connect", None);
     done.device = path.clone();
     set(
         system,
@@ -583,7 +689,7 @@ pub async fn pair(
             {
                 None
             }
-            Ok(Err(zbus::Error::MethodError(name, _, _))) => Some(name.as_str().to_string()),
+            Ok(Err(zbus::Error::MethodError(name, why, _))) => Some(super::bluez::refusal(name.as_str(), why.as_deref())),
             _ => Some("no answer".into()),
         };
         // The gateway comes a moment after the profile; the phone's own word of it meanwhile.
@@ -642,6 +748,11 @@ pub(crate) mod tests {
 
     #[interface(name = "org.bluez.Adapter1")]
     impl Adapter {
+        fn remove_device(&self, device: OwnedObjectPath) {
+            let mut s = self.0.lock().unwrap();
+            s.paired = false;
+            s.asked.push(format!("RemoveDevice {device}"));
+        }
         #[zbus(property)]
         fn powered(&self) -> bool {
             self.0.lock().unwrap().powered
@@ -805,6 +916,7 @@ pub(crate) mod tests {
             window: Duration::from_millis(1500),
             passkey: Duration::from_millis(300),
             gateway: Duration::from_millis(400),
+            ask: Duration::from_millis(200),
         }
     }
 
@@ -864,7 +976,7 @@ pub(crate) mod tests {
                 let gw = gw.clone();
                 Box::pin(async move { *gw.lock().unwrap() })
             };
-            pair(&client, out_tx, in_rx, Some("Pixel 8"), gateway, t).await
+            pair(&client, out_tx, in_rx, Some("Pixel 8"), gateway, t, &|_, _| ()).await
         });
         Rig {
             server,
@@ -1117,7 +1229,7 @@ pub(crate) mod tests {
         *r.up.lock().unwrap() = true;
         let done = (&mut r.pairing).await.unwrap().unwrap();
         assert!(done.was_bonded);
-        assert_eq!(r.told(), ["bonded", "connected"]);
+        assert_eq!(r.told(), ["check", "bonded", "connected"]);
         // Nothing was made pairable and no agent registered.
         assert_eq!(
             r.st.lock().unwrap().asked,
@@ -1129,6 +1241,57 @@ pub(crate) mod tests {
         let f = (&mut r.pairing).await.unwrap().unwrap_err();
         assert_eq!(f.reason, "no_hfp");
         assert!(f.detail.contains("telephony"), "{}", f.detail);
-        assert_eq!(r.told(), ["bonded", "failed no_hfp"]);
+        assert_eq!(r.told(), ["check", "bonded", "failed no_hfp"]);
+    }
+
+    fn says(state: &str, reason: Option<&str>) -> Value {
+        let mut v = serde_json::json!({"t": "calls_bt", "state": state});
+        if let Some(r) = reason {
+            v["reason"] = r.into();
+        }
+        v
+    }
+
+    /// BlueZ has the bond and the phone has not (seen on a Pixel, 2026-12-31: every connection was a new pairing
+    /// nobody here answered): BlueZ's half is removed and the two pair again.
+    #[tokio::test]
+    async fn a_bond_the_phone_has_forgotten_is_made_anew() {
+        let mut r = rig(true, true, quick()).await;
+        let asked = r.from_otsvetd.recv().await.unwrap();
+        assert_eq!(asked, serde_json::json!({"t": "calls_bt", "do": "check", "addr": "00:1A:7D:DA:71:13"}));
+        r.to_otsvetd.send(says("failed", Some("not_bonded"))).await.unwrap();
+        r.agent_is_up().await;
+        assert_eq!(r.st.lock().unwrap().asked[0], format!("RemoveDevice {DEVICE}"));
+        r.to_otsvetd.send(confirm("123456")).await.unwrap();
+        assert!(ask_agent(&r.server, DEVICE, 123456).await);
+        r.st.lock().unwrap().paired = true;
+        *r.up.lock().unwrap() = true;
+        let done = (&mut r.pairing).await.unwrap().unwrap();
+        assert!(!done.was_bonded);
+        assert_eq!(r.told(), ["pair", "bonded", "connected"]);
+    }
+
+    /// The other way round: the phone is bonded already and BlueZ is not. Said at once, not after two minutes.
+    #[tokio::test]
+    async fn a_bond_only_the_phone_has_is_said_as_that() {
+        let long = Timings { window: Duration::from_secs(30), ..quick() };
+        let mut r = rig(true, false, long).await;
+        r.agent_is_up().await;
+        r.to_otsvetd.send(says("bonded", None)).await.unwrap();
+        let f = tokio::time::timeout(Duration::from_secs(5), &mut r.pairing).await.unwrap().unwrap().unwrap_err();
+        assert_eq!(f.reason, "not_bonded");
+        assert!(f.detail.contains("forget the computer"), "{}", f.detail);
+        assert_eq!(r.told(), ["pair", "failed not_bonded"]);
+        assert!(!r.st.lock().unwrap().pairable);
+    }
+
+    /// A phone whose Bluetooth is off says so before anything is touched, and the bond stays.
+    #[tokio::test]
+    async fn a_phone_with_its_bluetooth_off_keeps_the_bond() {
+        let mut r = rig(true, true, quick()).await;
+        r.to_otsvetd.send(says("failed", Some("no_bluetooth"))).await.unwrap();
+        let f = (&mut r.pairing).await.unwrap().unwrap_err();
+        assert_eq!((f.reason, f.phone.as_deref()), ("refused", Some("no_bluetooth")));
+        assert!(r.st.lock().unwrap().asked.is_empty());
     }
 }

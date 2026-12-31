@@ -165,6 +165,11 @@ struct Phone {
     bt: Option<mpsc::Sender<Value>>,
     /// A Bluetooth pairing over Otsvet runs.
     pairing: bool,
+    /// Where that pairing is, for a window: `{step, passkey?}` (btpair::Progress).
+    step: Option<Value>,
+    /// BlueZ has the phone's bond and the phone says it has not: nothing is connected (the phone would ask its person
+    /// to pair, and nobody answers here) until they pair again.
+    forgotten: bool,
     /// A pairing or a voice check needs the hands-free link up though no call is taken here: how many.
     hold: u32,
     /// The phone's device in BlueZ, paired: once a pairing, a check or a look found it.
@@ -316,10 +321,12 @@ pub fn set_system(system: &Connection) {
     }
 }
 
-/// A welcome from receiver `id` (a connection's, the short query's): one with `calls` is a phone to subscribe to.
-pub fn welcomed(id: &str, w: &Value) {
-    if let (Some(h), true) = (HUB.get(), w["calls"].is_object()) {
-        h.offer(id);
+/// Phone `id` was paired with (again): a connection of before is made anew, for what the phone allows now.
+pub fn paired(id: &str) {
+    if let Some(h) = HUB.get().cloned() {
+        let id = id.to_string();
+        h.offer(&id);
+        tokio::spawn(async move { h.renew(&id).await });
     }
 }
 
@@ -464,6 +471,8 @@ impl Hub {
                     bluez: None,
                     bt: None,
                     pairing: false,
+                    step: None,
+                    forgotten: false,
                     hold: 0,
                     bt_device: None,
                     check: None,
@@ -487,6 +496,39 @@ impl Hub {
                 wait: Wait::Sent,
                 reply,
             });
+        }
+    }
+
+    /// Ends the connection to phone `id`, which is then made anew; one not held is looked at once.
+    async fn renew(&self, id: &str) {
+        if self.cmd(id, json!({"t": "bye"}), Wait::Sent).await.is_err() {
+            self.wake(id);
+        }
+    }
+
+    /// The phone itself (its certificate is the one pinned) says that it is not paired with this computer: the pin
+    /// is no use, and kept it would only say "paired" where nothing works. Its person is told, and may pair again.
+    async fn unpaired(&self, id: &str, name: &str) {
+        eprintln!("[otsvetd] calls: {name} has forgotten this computer: not paired any more");
+        let Some(st) = &self.0.st else { return };
+        // Being paired again right now.
+        if st.lock().await.codes.contains_key(id) {
+            return;
+        }
+        if let Err(e) = crate::config_dir().and_then(|d| pair::forget(&d, id)) {
+            eprintln!("[otsvetd] calls: the pairing was not removed ({})", e.kind());
+            return;
+        }
+        self.say(
+            "dialog-warning",
+            &format!("{} is not paired with this computer any more", otsvet_proto::short(name)),
+            "It was forgotten on the phone. Open Otsvet here to pair again.",
+            &[],
+        )
+        .await;
+        let conn = lock(&self.0.dbus).clone();
+        if let Some(c) = conn {
+            crate::api::phones_changed(&c).await;
         }
     }
 
@@ -576,7 +618,14 @@ impl Hub {
         let caps = match o.first["t"].as_str() {
             Some("welcome") => otsvet_proto::msg::Welcome::read(&o.first).calls,
             // It forgot the pairing: calls are not this computer's any more.
-            Some("pair" | "pair_refused") => None,
+            Some("pair" | "pair_refused") => {
+                drop(o);
+                self.unpaired(id, &t.name).await;
+                if let Some(a) = first {
+                    let _ = a.reply.send(Err("the phone has forgotten this computer: pair again".into()));
+                }
+                return Lost::Off;
+            }
             _ => return Lost::Was(false),
         };
         let Some(caps) = caps else {
@@ -662,8 +711,15 @@ impl Hub {
                         }
                         // A refusal of calls_bt goes where its lines go, as a failure.
                         Some("error") if v["for"] == "calls_bt" => {
-                            let reason = if v["code"] == "not_allowed" { "no_permission" } else { "refused" };
+                            let not_allowed = v["code"] == "not_allowed";
+                            let reason = if not_allowed { "not_allowed" } else { "refused" };
                             self.bt_line(id, CallsBt::failed(reason, &proto::refusal(&v)).to_value());
+                            // This computer had the calls when the connection was made: that is so no more (its
+                            // setting, or the pairing itself). The next connection's welcome says how it is.
+                            if not_allowed {
+                                eprintln!("[otsvetd] calls: {} allows less than it did: asked anew", t.name);
+                                break Lost::Was(true);
+                            }
                         }
                         Some("calls_bt") => self.bt_line(id, v),
                         Some("contacts") => match v["state"].as_str() {
@@ -739,6 +795,10 @@ impl Hub {
                     }
                     if crate::send(&mut wr, &a.msg).await.is_err() {
                         let _ = a.reply.send(Err("the phone is not connected now".into()));
+                        break Lost::Was(true);
+                    }
+                    if a.msg["t"] == "bye" {
+                        let _ = a.reply.send(Ok(Value::Null));
                         break Lost::Was(true);
                     }
                     let within = match a.wait {
@@ -1358,20 +1418,28 @@ impl Hub {
         if plan::gateway(&hands, bt.as_deref()).is_some() {
             return;
         }
-        // Paired already: the link is made when a call is taken here.
+        // Paired already: the link is made when a call is taken here. Unless the phone has forgotten it.
         let system = lock(&self.0.system).clone();
         if let (Some(s), Some(bt)) = (system, bt.as_deref()) {
             if let Some(d) = btpair::device(&s, None, Some(bt)).await {
                 if let Some(p) = lock(&self.0.phones).get_mut(id) {
                     p.bt_device = Some(d.path);
                 }
+                let _ = self.phone_bt(id).await;
                 self.changed().await;
                 self.phones_changed().await;
-                return;
+                if !lock(&self.0.phones).get(id).is_some_and(|p| p.forgotten) {
+                    return;
+                }
             }
         }
-        if let Some(p) = lock(&self.0.phones).get_mut(id) {
-            p.offered = true;
+        // A window that sets the phone up goes on to pair by itself: a moment for it, then the offer.
+        if !cfg!(test) {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+        }
+        match lock(&self.0.phones).get_mut(id) {
+            Some(p) if p.connected && !p.pairing && p.caps.mode() == proto::VOICE => p.offered = true,
+            _ => return,
         }
         let name = match otsvet_proto::short(&name) {
             n if n.is_empty() => "the phone".to_string(),
@@ -1490,6 +1558,13 @@ impl Hub {
     async fn pair_bluetooth_now(&self, id: &str) -> Result<String, String> {
         let id = id.to_string();
         let system = lock(&self.0.system).clone();
+        // A check of the phone's bond may be on its way still: a moment, not a refusal.
+        for _ in 0..50 {
+            if !lock(&self.0.phones).get(&id).is_some_and(|p| p.bt.is_some() && !p.pairing) {
+                break;
+            }
+            tokio::time::sleep(CHECK / 40).await;
+        }
         let (rx, bt_name) = {
             let mut phones = lock(&self.0.phones);
             let p = phones.get_mut(&id).ok_or("the phone is gone")?;
@@ -1505,9 +1580,30 @@ impl Hub {
             let (tx, rx) = mpsc::channel(32);
             p.bt = Some(tx);
             p.pairing = true;
+            p.step = Some(json!({"step": "ask"}));
             (rx, p.caps.bt_name.clone())
         };
         self.phones_changed().await;
+        // The steps, one signal after the other, in their order.
+        let (steps_tx, mut steps) = mpsc::unbounded_channel::<Value>();
+        let teller = {
+            let (hub, id) = (self.clone(), id.clone());
+            tokio::spawn(async move {
+                while let Some(s) = steps.recv().await {
+                    if let Some(p) = lock(&hub.0.phones).get_mut(&id) {
+                        p.step = Some(s);
+                    }
+                    hub.phones_changed().await;
+                }
+            })
+        };
+        let progress = move |step: &'static str, passkey: Option<&str>| {
+            let mut s = json!({"step": step});
+            if let Some(k) = passkey {
+                s["passkey"] = k.into();
+            }
+            let _ = steps_tx.send(s);
+        };
         eprintln!("[otsvetd] calls: pairing Bluetooth with the phone over Otsvet");
         let (out, mut lines) = mpsc::channel::<Value>(32);
         let sender = {
@@ -1526,10 +1622,7 @@ impl Hub {
                 );
                 let _ = out.send(f.to_value()).await;
                 drop(out);
-                Err(btpair::Fail {
-                    reason: "no_bluetooth",
-                    detail: f.detail.unwrap_or_default(),
-                })
+                Err(btpair::fail("no_bluetooth", f.detail.unwrap_or_default()))
             }
             Some(system) => {
                 let gateway = {
@@ -1549,35 +1642,56 @@ impl Hub {
                     bt_name.as_deref(),
                     gateway,
                     btpair::Timings::real(),
+                    &progress,
                 )
                 .await
             }
         };
+        drop(progress);
+        let _ = teller.await;
         // Everything said to the phone is on its way before anything else is.
         let _ = sender.await;
         if let Some(p) = lock(&self.0.phones).get_mut(&id) {
             p.bt = None;
-            p.pairing = false;
             if let Ok(d) = &done {
                 p.bt_device = Some(d.device.clone());
                 p.bluez = None;
+                p.forgotten = false;
+                p.step = Some(json!({"step": "check"}));
+            } else {
+                p.pairing = false;
+                p.step = None;
             }
         }
+        self.phones_changed().await;
         let report = match done {
             Ok(d) => {
                 eprintln!("[otsvetd] calls: Bluetooth is paired and the hands-free link is up");
                 let check = self.check(&id).await;
+                if let Some(p) = lock(&self.0.phones).get_mut(&id) {
+                    p.pairing = false;
+                    p.step = None;
+                }
                 json!({"ok": check["ok"], "paired": true, "was_bonded": d.was_bonded, "reason": "",
-                       "detail": check["reason"], "check": check})
+                       "code": check["code"], "detail": check["reason"], "check": check})
             }
             Err(f) => {
-                eprintln!("[otsvetd] calls: Bluetooth pairing failed ({})", f.reason);
+                eprintln!(
+                    "[otsvetd] calls: Bluetooth pairing failed ({}{})",
+                    f.reason,
+                    f.phone.as_deref().map(|p| format!(", the phone says {}", proto::redact::word(p))).unwrap_or_default()
+                );
+                let code = match &f.phone {
+                    Some(p) => check::phone_code(Some(p)),
+                    None if f.reason == "not_bonded" => "phone_keeps",
+                    None => f.reason,
+                };
                 otsvet_proto::crash::error("bt-pair", &format!("Bluetooth pairing failed: {} ({})", f.reason, f.detail));
                 let report = json!({"ok": false, "reason": f.detail, "steps": []});
                 self.say("dialog-warning", &check::title(&report), "", &[])
                     .await;
                 json!({"ok": false, "paired": false, "was_bonded": false, "reason": f.reason,
-                       "detail": f.detail, "check": Value::Null})
+                       "code": code, "detail": f.detail, "check": Value::Null})
             }
         };
         self.phones_changed().await;
@@ -1585,17 +1699,22 @@ impl Hub {
         Ok(report.to_string())
     }
 
-    /// The phone's answer to `calls_bt` `check`.
     /// The address of this computer's adapter the phone `id` is paired with (BlueZ, by its device's path).
     async fn adapter_of(&self, id: &str) -> Option<String> {
-        let device = lock(&self.0.phones).get(id)?.bt_device.clone()?;
-        let (adapter, _) = device.rsplit_once("/dev_")?;
+        let (device, name) = lock(&self.0.phones).get(id).map(|p| (p.bt_device.clone(), p.caps.bt_name.clone()))?;
         let system = lock(&self.0.system).clone()?;
+        let device = match device {
+            Some(d) => d,
+            None => btpair::device(&system, None, Some(name.as_deref()?)).await?.path,
+        };
+        let (adapter, _) = device.rsplit_once("/dev_")?;
         let p = zbus::Proxy::new(&system, "org.bluez", adapter.to_string(), "org.bluez.Adapter1").await.ok()?;
         p.get_property::<String>("Address").await.ok().filter(|a| !a.is_empty())
     }
 
+    /// The phone's answer to `calls_bt` `check`; whether it still has the bond is kept (`Phone::forgotten`).
     async fn phone_bt(&self, id: &str) -> Result<CallsBt, String> {
+        let addr = self.adapter_of(id).await;
         let mut rx = {
             let mut phones = lock(&self.0.phones);
             let p = phones.get_mut(id).ok_or("the phone is gone")?;
@@ -1609,7 +1728,6 @@ impl Hub {
             p.bt = Some(tx);
             rx
         };
-        let addr = self.adapter_of(id).await;
         let sent = self.cmd(id, CallsBt::check(addr.as_deref()).to_value(), Wait::Sent).await;
         let answer = tokio::time::timeout(CHECK, async {
             while let Some(v) = rx.recv().await {
@@ -1621,13 +1739,26 @@ impl Hub {
             None
         })
         .await;
+        let answer = answer.ok().flatten();
         if let Some(p) = lock(&self.0.phones).get_mut(id) {
             p.bt = None;
+            // Only a phone told which adapter is meant can say that.
+            if let (Some(m), true) = (&answer, addr.is_some()) {
+                match m.reason.as_deref() {
+                    Some("not_bonded") => {
+                        if !p.forgotten {
+                            eprintln!("[otsvetd] calls: the phone has forgotten this computer's Bluetooth: to be paired again");
+                        }
+                        p.forgotten = true;
+                        p.bt_device = None;
+                    }
+                    Some("no_hfp") | None => p.forgotten = false,
+                    _ => {}
+                }
+            }
         }
         sent?;
         answer
-            .ok()
-            .flatten()
             .ok_or_else(|| "the phone did not say how its Bluetooth stands".to_string())
     }
 
@@ -1669,6 +1800,8 @@ impl Hub {
             Ok(Some(d)) => d.address.clone(),
             _ => String::new(),
         };
+        let said = self.phone_bt(id).await;
+        let forgotten = lock(&self.0.phones).get(id).is_some_and(|p| p.forgotten);
         // The gateway's name is the device's, where the phone did not tell its own.
         let named = bt_name.or_else(|| match &device {
             Ok(Some(d)) if !d.alias.is_empty() => Some(d.alias.clone()),
@@ -1684,22 +1817,20 @@ impl Hub {
         let pipewire = if hands.service == Some("pipewire")
             && crate::calls::plan::gateway(&hands, named.as_deref()).is_some()
         {
-            check::Step {
-                step: "pipewire",
-                status: check::PASS,
-                detail: "PipeWire's own hands-free has the phone's link".into(),
-            }
+            check::step("pipewire", check::PASS, "", "PipeWire's own hands-free has the phone's link")
         } else {
             let dump = self.pw_dump().await;
             check::pipewire(dump.as_ref().map_err(String::as_str), &address)
         };
         // Found by its name: its path is kept, for the check to tell the phone which adapter it is paired with.
-        if let (Ok(Some(d)), Some(p)) = (&device, lock(&self.0.phones).get_mut(id)) {
+        if let (Ok(Some(d)), Some(p), false) = (&device, lock(&self.0.phones).get_mut(id), forgotten) {
             p.bt_device.get_or_insert_with(|| d.path.clone());
         }
-        let said = self.phone_bt(id).await;
         let steps = [
-            check::bluetooth(device.as_ref().map(Option::as_ref).map_err(|e| *e)),
+            match &device {
+                Ok(Some(_)) if forgotten => check::forgotten(),
+                _ => check::bluetooth(device.as_ref().map(Option::as_ref).map_err(|e| *e)),
+            },
             check::telephony(&hands, named.as_deref(), bluez_own),
             pipewire,
             check::phone(said.as_ref().map_err(String::as_str)),
@@ -1738,6 +1869,10 @@ impl Hub {
         self.hold(&id, true);
         if let Some(p) = lock(&self.0.phones).get_mut(&id) {
             p.bluez = None;
+        }
+        // Asked first: a phone that has forgotten the bond is not connected to, it would ask its person to pair.
+        if plan::gateway(&self.hands().await.1, caps.bt_name.as_deref()).is_none() {
+            let _ = self.phone_bt(&id).await;
         }
         self.hands_for(&id, &caps).await;
         let report = self.check(&id).await;
@@ -1898,6 +2033,7 @@ impl Hub {
                 let (hfp, detail) = match (plan::gateway(&hands, bt), &p.bluez) {
                     _ if mode == proto::OFF => (false, OFF_HERE.to_string()),
                     _ if mode == proto::NOTIFY => (false, SHOWN_ONLY.to_string()),
+                    (None, _) if p.forgotten => (false, format!("control only: {}", check::FORGOTTEN)),
                     (Some(_), _) => (
                         true,
                         format!(
@@ -1921,7 +2057,9 @@ impl Hub {
                 };
                 json!({
                     "id": id, "name": p.name, "connected": p.connected, "mode": mode, "can": p.caps.can,
-                    "pairing": p.pairing, "hfp_check": p.check.clone().unwrap_or(Value::Null),
+                    "pairing": p.pairing, "pair_step": p.step.clone().unwrap_or(Value::Null),
+                    "bond": if p.forgotten { "forgotten" } else if p.bt_device.is_some() { "paired" } else { "none" },
+                    "hfp_check": p.check.clone().unwrap_or(Value::Null),
                     "voice": p.caps.voice.clone().unwrap_or_default(),
                     "voice_over_net": over_net && p.caps.voice_net(),
                     "bt_name": bt.unwrap_or(""), "hfp": hfp,
@@ -2162,6 +2300,12 @@ impl Hub {
             }
             return (t, hands);
         }
+        if lock(&self.0.phones).get(id).is_some_and(|p| p.forgotten) {
+            if let Some(p) = lock(&self.0.phones).get_mut(id) {
+                p.bluez = Some((Instant::now(), check::FORGOTTEN.into()));
+            }
+            return (t, hands);
+        }
         let lately = lock(&self.0.phones)
             .get(id)
             .and_then(|p| p.bluez.as_ref().map(|b| b.0.elapsed() < BLUEZ_AGAIN))
@@ -2182,6 +2326,18 @@ impl Hub {
                 *lock(&self.0.hands) = hands.clone();
             }
             let found = plan::gateway(&hands, Some(bt)).is_some();
+            if !found {
+                eprintln!("[otsvetd] calls: {}", outcome.words());
+            }
+            // Refused: whether the phone still has the bond is asked aside, the call does not wait for it.
+            if matches!(outcome, bluez::Outcome::Failed(_)) {
+                let (hub, id) = (self.clone(), id.to_string());
+                tokio::spawn(async move {
+                    let _ = hub.phone_bt(&id).await;
+                    hub.phones_changed().await;
+                    hub.changed().await;
+                });
+            }
             let device = btpair::device(&system, None, Some(bt)).await;
             if let Some(p) = lock(&self.0.phones).get_mut(id) {
                 if let Some(d) = device {

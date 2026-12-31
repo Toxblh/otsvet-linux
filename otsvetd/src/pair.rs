@@ -375,6 +375,23 @@ pub fn refused(v: &Value) -> Failed {
     )
 }
 
+/// Why, as a word a window has its own text for.
+pub fn code(f: &Failed) -> &'static str {
+    match f {
+        Failed::Refused(r, _) => match r.as_str() {
+            "denied" => "denied",
+            "banned" => "banned",
+            "busy" => "busy",
+            "wrong_code" => "wrong_code",
+            "timeout" => "timeout",
+            "dismissed" => "dismissed",
+            _ => "refused",
+        },
+        Failed::BadReceiver => "wrong_code",
+        Failed::Io(_) => "broken",
+    }
+}
+
 /// A refusal in words, for the person at the sender.
 pub fn explain(f: &Failed, tv: &str) -> String {
     let wait = |s: &u64| {

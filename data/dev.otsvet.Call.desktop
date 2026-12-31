@@ -12,3 +12,10 @@ Terminal=false
 Categories=Network;Telephony;
 MimeType=x-scheme-handler/tel;x-scheme-handler/callto;
 StartupNotify=false
+Actions=setup;
+
+[Desktop Action setup]
+Name=Set Up a Phone
+Name[ru]=Настроить телефон
+Name[uk]=Налаштувати телефон
+Exec=otsvet-call --setup

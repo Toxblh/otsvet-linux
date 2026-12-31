@@ -726,6 +726,8 @@ async fn without_the_gateway_bluez_is_asked_once_then_it_is_control_only() {
     );
     // Not asked again for the next command.
     hub.dial("", "+15550123").await.unwrap();
+    // The voice stayed on the phone though BlueZ has the bond: the phone was asked whether it has it too.
+    assert_eq!(phone.next().await["do"], "check");
     assert_eq!(phone.next().await, example("call_cmd/dial.json"));
     assert_eq!(asked.lock().unwrap().len(), 1);
 }
@@ -1048,6 +1050,10 @@ impl Phone2 {
 
     async fn push(&self, example_path: &str) {
         self.push.send(example(example_path)).await.unwrap();
+    }
+
+    async fn say(&self, v: Value) {
+        self.push.send(v).await.unwrap();
     }
 }
 
@@ -1555,8 +1561,15 @@ async fn bluetooth_is_paired_over_net_and_the_voice_check_passes() {
         .await
         .unwrap();
     *lock(&hub.0.telephony) = Some(Telephony::on(client, telephony::Kind::PipeWire));
-    let r = check(&hub, &mut phone, Some("calls_bt/connected.json")).await;
-    assert_eq!(failed(&r), ["telephony"]);
+    // With no link there the phone is asked twice: whether it has the bond, before it is connected to, and after.
+    let first = hub.clone();
+    let asked = tokio::spawn(async move { first.test_voice("").await });
+    for _ in 0..2 {
+        assert_eq!(phone.next().await, example("calls_bt/check-addr.json"));
+        phone.push("calls_bt/connected.json").await;
+    }
+    let r: Value = serde_json::from_str(&asked.await.unwrap().unwrap()).unwrap();
+    assert_eq!((failed(&r), r["code"].as_str()), (vec!["telephony".to_string()], Some("no_gateway")));
     assert_eq!(
         r["reason"],
         "pipewire runs, but has no hands-free gateway for the phone"
@@ -1668,4 +1681,53 @@ async fn the_copy_of_the_contacts_is_kept_searched_and_deleted() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     panic!("the copy stayed after the setting left voice");
+}
+
+/// BlueZ has the phone's bond and the phone has forgotten it: it is never called ready, BlueZ is not asked to connect
+/// (the phone would ask its person to pair, with nobody to answer here), and pairing is offered.
+#[tokio::test]
+async fn a_bond_the_phone_has_forgotten_is_not_called_ready() {
+    let (hub, mut phone) = phone_for_setup(welcome()).await;
+    let (shown, _notes, buttons) = with_notes(&hub).await;
+    let (system, bluez) = p2p().await;
+    let bt = btpair::tests::fake(&bluez, true, true).await;
+    *lock(&hub.0.system) = Some(system);
+    let (client, server) = p2p().await;
+    server.object_server().at("/org/pipewire/Telephony", fdo::ObjectManager).await.unwrap();
+    *lock(&hub.0.telephony) = Some(Telephony::on(client, telephony::Kind::PipeWire));
+    hub.offer(PHONE);
+    assert_eq!(phone.next().await, example("calls_bt/check-addr.json"));
+    phone.say(json!({"t": "calls_bt", "state": "failed", "reason": "not_bonded"})).await;
+    let p = phone_when(&hub, |p| p["bond"] == "forgotten").await;
+    assert_eq!(p["hfp"], false);
+    let offers = shown_when(&shown, |s| !s.is_empty()).await;
+    assert!(offers[0].contains("Pair over Bluetooth?"), "{offers:?}");
+    phone.push("calls/ringing.json").await;
+    calls_when(&hub, |r| r.len() == 1 && r[0]["voice"] == "phone").await;
+    let answering = {
+        let hub = hub.clone();
+        tokio::spawn(async move { hub.answer("", "").await })
+    };
+    assert_eq!(phone.next().await, example("call_cmd/answer.json"));
+    answering.await.unwrap().unwrap();
+    assert!(bt.lock().unwrap().asked.is_empty(), "{:?}", bt.lock().unwrap().asked);
+    buttons.abort();
+}
+
+/// The phone allows less than its welcome said (its person has forgotten this computer meanwhile): the connection is
+/// made anew, and its welcome says how it is.
+#[tokio::test]
+async fn a_refused_check_has_the_phone_asked_anew() {
+    let (hub, mut phone) = phone_for_setup(welcome()).await;
+    hub.offer(PHONE);
+    phone_when(&hub, |p| p["mode"] == "voice" && p["connected"] == true).await;
+    let testing = {
+        let hub = hub.clone();
+        tokio::spawn(async move { hub.test_voice("").await })
+    };
+    assert_eq!(phone.next().await["do"], "check");
+    *lock(&phone.welcome) = example("welcome/off.json");
+    phone.say(json!({"t": "error", "code": "not_allowed", "for": "calls_bt"})).await;
+    let _ = testing.await.unwrap();
+    phone_when(&hub, |p| p["mode"] == "off").await;
 }

@@ -1179,7 +1179,7 @@ dependencies = [
 
 [[package]]
 name = "otsvet-call"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "gtk4",
  "libadwaita",
@@ -1189,7 +1189,7 @@ dependencies = [
 
 [[package]]
 name = "otsvet-proto"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "jsonschema",
  "libc",
@@ -1203,7 +1203,7 @@ dependencies = [
 
 [[package]]
 name = "otsvetctl"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "otsvet-proto",
  "serde",
@@ -1214,7 +1214,7 @@ dependencies = [
 
 [[package]]
 name = "otsvetd"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "base64",
  "futures-util",

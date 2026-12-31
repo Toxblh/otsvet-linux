@@ -65,6 +65,17 @@ pub async fn own_telephony(system: &Connection, device: &str) -> bool {
     )
 }
 
+/// BlueZ's refusal: its error's name and its own word for why (`br-connection-refused`), when that is one word.
+pub fn refusal(name: &str, why: Option<&str>) -> String {
+    let word = |w: &&str| {
+        !w.is_empty() && w.len() <= 60 && w.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+    };
+    match why.filter(word) {
+        Some(w) => format!("{name}, {w}"),
+        None => name.to_string(),
+    }
+}
+
 type Props = HashMap<String, OwnedValue>;
 
 fn get<T: TryFrom<OwnedValue>>(p: &Props, key: &str) -> Option<T> {
@@ -115,7 +126,7 @@ pub async fn connect_hfp(system: &Connection, bt_name: &str) -> Outcome {
         {
             Outcome::Connected
         }
-        Ok(Err(zbus::Error::MethodError(name, _, _))) => Outcome::Failed(name.as_str().to_string()),
+        Ok(Err(zbus::Error::MethodError(name, why, _))) => Outcome::Failed(refusal(name.as_str(), why.as_deref())),
         Ok(Err(_)) => Outcome::Failed("no answer from BlueZ".into()),
         Err(_) => Outcome::Failed("the phone did not take the connection in time".into()),
     }

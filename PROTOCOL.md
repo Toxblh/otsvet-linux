@@ -181,7 +181,9 @@ differ: nothing is confirmed), `timeout`, `not_bonded`, `no_hfp` (bonded, but th
 same result: the voice is counted as working only when both said `connected` with `"hfp":true` and the computer's
 own check of its sound path passed. Only in `voice`: else `not_allowed`. A `check` carries the computer's adapter in
 `addr` when it knows it: a phone paired with it another way (its settings, another app) keeps that address as the
-computer's, as after `pair`.
+computer's, as after `pair`. A bond only one end holds is none: the computer asks with a `check` before it uses one of
+before, and on `not_bonded` removes its half and pairs anew; a phone that says `bonded` with nothing confirmed on the
+computer holds one the computer has not, and its person is told to remove it there (`failed`, `not_bonded`).
 
 **Voice over Bluetooth (the baseline).** Otsvet carries no voice here. A computer that is the phone's hands-free
 (HFP, the computer in the HF role: PipeWire's `org.pipewire.Telephony`, or oFono) sees the same call there, and

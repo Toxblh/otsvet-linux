@@ -92,7 +92,6 @@ pub struct Words {
     pub answer: &'static str,
     pub decline: &'static str,
     pub call: &'static str,
-    pub no_phone: &'static str,
     pub search: &'static str,
     pub call_to: &'static str,
     pub incoming_short: &'static str,
@@ -120,7 +119,6 @@ const EN: Words = Words {
     answer: "Answer",
     decline: "Decline",
     call: "Call",
-    no_phone: "No phone paired: otsvetctl pair",
     search: "Name or number",
     call_to: "Call",
     incoming_short: "incoming",
@@ -148,7 +146,6 @@ const RU: Words = Words {
     answer: "Ответить",
     decline: "Отклонить",
     call: "Позвонить",
-    no_phone: "Нет сопряжённого телефона: otsvetctl pair",
     search: "Имя или номер",
     call_to: "Позвонить",
     incoming_short: "входящий",
@@ -176,7 +173,6 @@ const UK: Words = Words {
     answer: "Відповісти",
     decline: "Відхилити",
     call: "Зателефонувати",
-    no_phone: "Немає спареного телефону: otsvetctl pair",
     search: "Ім'я або номер",
     call_to: "Зателефонувати",
     incoming_short: "вхідний",
@@ -209,6 +205,15 @@ pub fn words() -> &'static Words {
     W.get_or_init(|| {
         lang_of(&["LANGUAGE", "LC_ALL", "LC_MESSAGES", "LANG"].map(|k| std::env::var(k).ok()))
     })
+}
+
+/// The desktop's language: 0 English, 1 Russian, 2 Ukrainian.
+pub fn lang() -> usize {
+    match words().incoming {
+        w if w == RU.incoming => 1,
+        w if w == UK.incoming => 2,
+        _ => 0,
+    }
 }
 
 /// The line under the name, at `now_ms`.

@@ -59,7 +59,12 @@ It also puts `51-otsvet.conf` into `~/.config/wireplumber/wireplumber.conf.d` (W
 no Bluetooth speaker, so no phone plays its music here. Headphones connected to the computer are not touched. Want the
 speaker back: delete the file and run `systemctl --user restart wireplumber`.
 
-Then, with [Otsvet](https://github.com/Toxblh/otsvet-android) open on the phone, on the same network:
+Then open [Otsvet](https://github.com/Toxblh/otsvet-android) on the phone, on the same network, and **Otsvet** here: with
+no phone paired it opens on the setup. Press *Pair*, type the code the phone shows, allow the calls on the phone, and
+confirm Bluetooth there; the window goes from step to step by itself, says in words what went wrong and has a button to
+try again, and checks the voice at the end. The phone button beside the keypad opens it again.
+
+The same in a terminal:
 
 ```sh
 otsvetctl phones          # the phones found

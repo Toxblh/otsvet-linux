@@ -26,44 +26,58 @@ const NO_SERVICE: &str =
 pub struct Step {
     pub step: &'static str,
     pub status: &'static str,
+    /// What is so, as a word a window has its own text for; empty when `detail` is all there is.
+    pub code: &'static str,
     pub detail: String,
 }
 
-fn step(step: &'static str, status: &'static str, detail: impl Into<String>) -> Step {
+pub fn step(step: &'static str, status: &'static str, code: &'static str, detail: impl Into<String>) -> Step {
     Step {
         step,
         status,
+        code,
         detail: detail.into(),
     }
 }
+
+/// BlueZ has the phone's bond and the phone has it no more.
+pub fn forgotten() -> Step {
+    step("bluetooth", FAIL, "forgotten", FORGOTTEN)
+}
+
+pub const FORGOTTEN: &str =
+    "the phone no longer has this computer among its paired Bluetooth devices: pair Bluetooth again";
 
 /// The phone among BlueZ's devices: paired, trusted and connected.
 pub fn bluetooth(device: Result<Option<&Device>, &str>) -> Step {
     const S: &str = "bluetooth";
     let d = match device {
-        Err(why) => return step(S, FAIL, why),
+        Err(why) => return step(S, FAIL, "no_bluetooth", why),
         Ok(None) => {
             return step(
                 S,
                 FAIL,
+                "not_paired",
                 "the phone is not among this computer's paired Bluetooth devices",
             )
         }
         Ok(Some(d)) => d,
     };
     match (d.paired, d.trusted, d.connected) {
-        (false, _, _) => step(S, FAIL, "the phone is not paired over Bluetooth"),
+        (false, _, _) => step(S, FAIL, "not_paired", "the phone is not paired over Bluetooth"),
         (_, false, _) => step(
             S,
             FAIL,
+            "not_trusted",
             "the phone is paired but not trusted: its calls would ask every time",
         ),
         (_, _, false) => step(
             S,
             FAIL,
+            "not_connected",
             "the phone is paired but not connected over Bluetooth now",
         ),
-        _ => step(S, PASS, "paired, trusted and connected"),
+        _ => step(S, PASS, "", "paired, trusted and connected"),
     }
 }
 
@@ -71,14 +85,15 @@ pub fn bluetooth(device: Result<Option<&Device>, &str>) -> Step {
 pub fn telephony(hands: &plan::Hands, bt_name: Option<&str>, bluez_own: bool) -> Step {
     const S: &str = "telephony";
     match (hands.service, plan::gateway(hands, bt_name)) {
-        (_, None) if bluez_own => step(S, FAIL, super::bluez::BLUEZ_OWN),
-        (None, _) => step(S, FAIL, NO_SERVICE),
+        (_, None) if bluez_own => step(S, FAIL, "bluez_own", super::bluez::BLUEZ_OWN),
+        (None, _) => step(S, FAIL, "no_service", NO_SERVICE),
         (Some(service), None) => step(
             S,
             FAIL,
+            "no_gateway",
             format!("{service} runs, but has no hands-free gateway for the phone"),
         ),
-        (Some(service), Some(_)) => step(S, PASS, format!("{service} has the phone's gateway")),
+        (Some(service), Some(_)) => step(S, PASS, "", format!("{service} has the phone's gateway")),
     }
 }
 
@@ -147,10 +162,11 @@ pub fn pipewire(dump: Result<&Value, &str>, address: &str) -> Step {
     const S: &str = "pipewire";
     let dump = match dump {
         Ok(d) => d,
-        Err(why) => return step(S, FAIL, format!("PipeWire could not be asked ({why})")),
+        // Not a failure of the voice: the tool to ask with is not on every system.
+        Err(why) => return step(S, SKIPPED, "", format!("PipeWire could not be asked ({why})")),
     };
     if address.is_empty() {
-        return step(S, FAIL, "the phone's Bluetooth address is not known here");
+        return step(S, FAIL, "not_paired", "the phone's Bluetooth address is not known here");
     }
     let c = card(dump, address);
     // The profile's name in PipeWire's bluez5 plugin for a phone (the remote audio gateway).
@@ -159,16 +175,18 @@ pub fn pipewire(dump: Result<&Value, &str>, address: &str) -> Step {
         return step(
             S,
             FAIL,
+            "no_card",
             "PipeWire has no Bluetooth card for the phone (is its Bluetooth support, libspa-bluetooth, installed?)",
         );
     }
     if c.nodes.iter().any(gateway) {
-        return step(S, PASS, "the phone's hands-free sound runs now");
+        return step(S, PASS, "", "the phone's hands-free sound runs now");
     }
     if c.active.as_ref().is_some_and(gateway) {
         return step(
             S,
             PASS,
+            "",
             "the phone's card is in its audio-gateway profile (its sound comes with a call)",
         );
     }
@@ -176,6 +194,7 @@ pub fn pipewire(dump: Result<&Value, &str>, address: &str) -> Step {
         return step(
             S,
             FAIL,
+            "card_profile",
             format!(
                 "the phone's card is not in its audio-gateway profile (it is in {})",
                 c.active.as_deref().unwrap_or("none")
@@ -185,6 +204,7 @@ pub fn pipewire(dump: Result<&Value, &str>, address: &str) -> Step {
     step(
         S,
         FAIL,
+        "no_role",
         "the phone's card has no audio-gateway profile: the hands-free role (hfp_hf) is not enabled in WirePlumber",
     )
 }
@@ -194,17 +214,31 @@ pub fn phone(answer: Result<&CallsBt, &str>) -> Step {
     const S: &str = "phone";
     let m = match answer {
         Ok(m) => m,
-        Err(why) => return step(S, FAIL, why),
+        Err(why) => return step(S, FAIL, "phone_silent", why),
     };
     match (m.state.as_deref(), m.hfp) {
-        (Some("connected"), Some(true)) => step(S, PASS, "the phone sees its hands-free link up"),
+        (Some("connected"), Some(true)) => step(S, PASS, "", "the phone sees its hands-free link up"),
         (Some("connected" | "bonded"), _) => step(
             S,
             FAIL,
+            "no_link",
             "the phone is paired, but its hands-free link to this computer is not up",
         ),
-        (Some("failed"), _) => step(S, FAIL, format!("the phone: {}", m.failure())),
-        _ => step(S, FAIL, "the phone did not say how its Bluetooth stands"),
+        (Some("failed"), _) => step(S, FAIL, phone_code(m.reason.as_deref()), format!("the phone: {}", m.failure())),
+        _ => step(S, FAIL, "phone_silent", "the phone did not say how its Bluetooth stands"),
+    }
+}
+
+/// The phone's reason (`calls_bt` `failed`) as a step's code.
+pub fn phone_code(reason: Option<&str>) -> &'static str {
+    match reason {
+        Some("no_bluetooth") => "phone_bluetooth",
+        Some("no_permission") => "phone_permission",
+        Some("not_allowed") => "phone_not_allowed",
+        Some("not_bonded") => "forgotten",
+        Some("no_hfp") => "no_link",
+        Some("timeout") => "phone_timeout",
+        _ => "phone_refused",
     }
 }
 
@@ -213,21 +247,24 @@ pub fn audio() -> Step {
     step(
         "audio",
         SKIPPED,
+        "",
         "a phone opens its sound link only in a call, and Otsvet starts none to try",
     )
 }
 
-/// The report of a check: `ok` when the first four steps passed, `reason` the first failure's words.
+/// The report of a check: `ok` when the first four steps passed (PipeWire's may be skipped: there may be nothing to
+/// ask it with, and the telephony service's gateway is its word), `reason` the first failure's words, `code` its code.
 pub fn report(steps: &[Step]) -> Value {
     let failed = steps.iter().find(|s| s.status == FAIL);
     let needed = ["bluetooth", "telephony", "pipewire", "phone"];
     let ok = needed
         .iter()
-        .all(|n| steps.iter().any(|s| s.step == *n && s.status == PASS));
+        .all(|n| steps.iter().any(|s| s.step == *n && (s.status == PASS || (*n == "pipewire" && s.status == SKIPPED))));
     json!({
         "ok": ok,
         "reason": failed.map(|s| s.detail.as_str()).unwrap_or(""),
-        "steps": steps.iter().map(|s| json!({"step": s.step, "status": s.status, "detail": s.detail}))
+        "code": failed.map(|s| s.code).unwrap_or(""),
+        "steps": steps.iter().map(|s| json!({"step": s.step, "status": s.status, "code": s.code, "detail": s.detail}))
             .collect::<Vec<_>>(),
     })
 }
@@ -344,7 +381,7 @@ pub(crate) mod tests {
         let s = pipewire(Err("pw-dump: not found"), ADDRESS);
         assert_eq!(
             (s.status, s.detail.as_str()),
-            (FAIL, "PipeWire could not be asked (pw-dump: not found)")
+            (SKIPPED, "PipeWire could not be asked (pw-dump: not found)")
         );
         // A profile PipeWire lists but cannot use is not one it offers.
         let mut unavailable = good_dump();
@@ -430,13 +467,13 @@ pub(crate) mod tests {
         );
         assert_eq!(
             r["steps"][4],
-            json!({"step": "audio", "status": "skipped", "detail": audio().detail})
+            json!({"step": "audio", "status": "skipped", "code": "", "detail": audio().detail})
         );
         assert_eq!(title(&r), "Calls on this computer: voice works");
         // One failure, whichever, and it does not work; the reason is the first one's.
         for i in 0..4 {
             let mut steps = good.to_vec();
-            steps[i] = step(steps[i].step, FAIL, format!("step {i} failed"));
+            steps[i] = step(steps[i].step, FAIL, "x", format!("step {i} failed"));
             let r = report(&steps);
             assert_eq!(r["ok"], false);
             assert_eq!(

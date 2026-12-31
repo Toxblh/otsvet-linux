@@ -1,9 +1,12 @@
 //! otsvet-call: the window of a phone's call on this computer, GTK 4 and libadwaita. Who (avatar and name), how
 //! long, the voice heard (left half) and sent (right half), mute, keypad, hang up; answer and decline when it rings.
 //! It runs in the session (`--service`) and comes up by itself when a call rings or is made; `--call tel:…` opens it
-//! with a number to call (nothing is dialled until Call is pressed). Everything goes through otsvetd on D-Bus.
+//! with a number to call (nothing is dialled until Call is pressed); `--setup` opens the window that pairs a phone
+//! (setup.rs). Everything goes through otsvetd on D-Bus.
 
 mod model;
+mod phones;
+mod setup;
 
 use std::{
     cell::RefCell,
@@ -40,6 +43,8 @@ const CSS: &str = r#"
 .otsvet-call .keypad .digit { font-size: 1.35em; font-weight: 500; }
 .otsvet-call .keypad .letters { font-size: 0.62em; opacity: 0.6; letter-spacing: 1px; }
 .otsvet-call .typed { font-size: 1.4em; font-feature-settings: "tnum"; min-height: 1.6em; }
+.setup-card { padding: 18px 16px; }
+.setup-code { font-size: 2.1em; font-weight: 600; letter-spacing: 4px; }
 .otsvet-call .call-name { font-weight: 700; font-size: 1.25em; }
 "#;
 
@@ -97,6 +102,8 @@ struct Ui {
     top: gtk::Box,
     buttons: gtk::Box,
     dialer: gtk::Box,
+    trouble: adw::Banner,
+    setup: Rc<setup::Setup>,
     search: gtk::SearchEntry,
     list: gtk::ListBox,
     pages: gtk::Stack,
@@ -285,8 +292,19 @@ impl Ui {
         pages.add_titled(&dial_page, Some("keypad"), w.keypad_tab);
         pages.add_titled(&contacts, Some("contacts"), w.contacts_tab);
         let switcher = gtk::StackSwitcher::builder().stack(&pages).halign(gtk::Align::Center).build();
+        // The phone's own window beside the pages, and what is wrong with it over them.
+        let phone = gtk::Button::from_icon_name("phone-symbolic");
+        phone.add_css_class("flat");
+        phone.add_css_class("circular");
+        phone.set_tooltip_text(Some(phones::t("title")));
+        phone.update_property(&[gtk::accessible::Property::Label(phones::t("title"))]);
+        let head = gtk::CenterBox::new();
+        head.set_start_widget(Some(&phone));
+        head.set_center_widget(Some(&switcher));
+        let trouble = adw::Banner::builder().button_label(phones::t("set_up")).build();
         let dialer = gtk::Box::new(gtk::Orientation::Vertical, 12);
-        dialer.append(&switcher);
+        dialer.append(&head);
+        dialer.append(&trouble);
         dialer.append(&pages);
         dialer.set_visible(false);
 
@@ -336,6 +354,8 @@ impl Ui {
             top,
             buttons,
             dialer,
+            trouble,
+            setup: setup::Setup::build(app),
             search,
             list,
             pages,
@@ -350,6 +370,25 @@ impl Ui {
             me: me.clone(),
         });
 
+        {
+            let s = Rc::downgrade(&ui.setup);
+            let open = move || {
+                if let Some(s) = s.upgrade() {
+                    s.present();
+                }
+            };
+            let o = open.clone();
+            phone.connect_clicked(move |_| o());
+            ui.trouble.connect_button_clicked(move |_| open());
+            let u = Rc::downgrade(&ui);
+            *ui.setup.on_change.borrow_mut() = Some(Box::new(move |p| {
+                if let Some(u) = u.upgrade() {
+                    let wrong = phones::trouble(p).filter(|_| !u.st.borrow().demo);
+                    u.trouble.set_title(wrong.unwrap_or_default());
+                    u.trouble.set_revealed(wrong.is_some());
+                }
+            }));
+        }
         for (i, (d, letters)) in KEYS.iter().enumerate() {
             let b = gtk::Button::new();
             b.add_css_class("flat");
@@ -1022,6 +1061,7 @@ impl Ui {
 
 fn on_bus(ui: &Rc<Ui>, bus: gio::DBusConnection) {
     *ui.bus.borrow_mut() = Some(bus.clone());
+    ui.setup.on_bus(&bus);
     let u = Rc::downgrade(ui);
     let calls = move |s: &str| {
         if let (Some(u), Ok(serde_json::Value::Array(rows))) = (u.upgrade(), serde_json::from_str(s)) {
@@ -1188,6 +1228,8 @@ fn main() -> glib::ExitCode {
             if let Some(u) = ui.borrow().clone() {
                 if u.st.borrow().shown.is_some() {
                     u.window.present();
+                } else if u.setup.nobody() {
+                    u.setup.present();
                 } else {
                     u.open_dialer();
                 }
@@ -1200,6 +1242,7 @@ fn main() -> glib::ExitCode {
         let Some(u) = ui.borrow().clone() else { return glib::ExitCode::FAILURE };
         let mut it = args.iter().skip(1);
         let mut shown = false;
+        let mut setup = false;
         while let Some(a) = it.next() {
             match a.as_str() {
                 "--service" => {
@@ -1271,10 +1314,19 @@ fn main() -> glib::ExitCode {
                     demo(&u, "ringing");
                     shown = true;
                 }
+                "--setup" => {
+                    u.setup.present();
+                    setup = true;
+                }
+                "--demo-setup" => {
+                    u.setup.demo(it.next().map(String::as_str).unwrap_or("found"));
+                    setup = true;
+                }
                 "--shot" => {
                     // A picture of the window to FILE after a moment, then quit: to look at it from afar.
                     let file = it.next().cloned().unwrap_or_else(|| "otsvet-call.png".into());
-                    let (w, app) = (u.window.clone(), app.clone());
+                    let w = if setup { u.setup.window() } else { &u.window };
+                    let (w, app) = (w.clone(), app.clone());
                     glib::timeout_add_local_once(Duration::from_millis(2500), move || {
                         let p = gtk::WidgetPaintable::new(Some(&w));
                         let snap = gtk::Snapshot::new();
@@ -1291,7 +1343,8 @@ fn main() -> glib::ExitCode {
                 }
                 "--help" | "-h" => {
                     print!(
-                        "otsvet-call [--service] [--call tel:NUMBER] [--demo | --demo-ringing]\n\
+                        "otsvet-call [--service] [--setup] [--call tel:NUMBER] [--demo | --demo-ringing]\n\
+                         --setup    pair a phone, and check the voice\n\
                          --service  stay in the session and come up for calls\n\
                          --call     open with a number to call (dialled when Call is pressed)\n",
                     );
@@ -1307,7 +1360,9 @@ fn main() -> glib::ExitCode {
         let service = args.iter().any(|a| a == "--service");
         if shown || u.st.borrow().shown.is_some() {
             u.window.present();
-        } else if !service {
+        } else if !service && !setup && u.setup.nobody() {
+            u.setup.present();
+        } else if !service && !setup {
             u.open_dialer();
         }
         glib::ExitCode::SUCCESS
